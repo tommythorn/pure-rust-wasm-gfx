@@ -14,83 +14,352 @@ use web_sys::{
 };
 
 const STORAGE_KEY: &str = "persistent_text";
-const WIDTH: u32 = 600;
-const HEIGHT: u32 = 400;
+const WIDTH: u32 = 160; // Smaller for demo
+const HEIGHT: u32 = 120;
+
+// Memory map:
+// 0x0000_0000 - 0x0000_3FFF: RAM (16KB)
+// 0x1000_0000 - 0x1000_4AFF: Framebuffer (160x120x4 = 76800 bytes)
+const RAM_SIZE: usize = 16384;
+const FB_START: u32 = 0x1000_0000;
+const FB_SIZE: usize = (WIDTH * HEIGHT * 4) as usize;
+
+struct RiscVCpu {
+    regs: [u32; 32],
+    pc: u32,
+    ram: Vec<u8>,
+}
+
+impl RiscVCpu {
+    fn new() -> Self {
+        let mut cpu = Self {
+            regs: [0; 32],
+            pc: 0,
+            ram: vec![0; RAM_SIZE],
+        };
+
+        // Load demo program (draws animated pattern)
+        cpu.load_program(&[
+            // x1 = framebuffer base (0x1000_0000)
+            0x10000137, // lui x2, 0x10000
+            0x00010093, // addi x1, x2, 0
+            // x3 = frame counter (starts at 0)
+            0x00000193, // addi x3, x0, 0
+            // LOOP: x4 = pixel index (0 to WIDTH*HEIGHT)
+            0x00000213, // addi x4, x0, 0
+            // x5 = max pixels (WIDTH * HEIGHT = 19200)
+            0x00004B37, // lui x6, 0x4B00 (gives us 19200 when shifted)
+            0x00030293, // addi x5, x6, 0
+            // PIXEL_LOOP:
+            // Calculate color based on position and frame
+            // red = (x4 & 0xFF) + x3
+            0x0FF27393, // andi x7, x4, 0xFF
+            0x003383B3, // add x7, x7, x3
+            // green = ((x4 >> 4) & 0xFF)
+            0x00425413, // srli x8, x4, 4
+            0x0FF47413, // andi x8, x8, 0xFF
+            // blue = ((x4 >> 8) & 0xFF)
+            0x00825493, // srli x9, x4, 8
+            0x0FF4F493, // andi x9, x9, 0xFF
+            // Calculate framebuffer address: fb_base + (pixel * 4)
+            0x00221513, // slli x10, x4, 2
+            0x00A08533, // add x10, x1, x10
+            // Store RGBA bytes
+            0x00750023, // sb x7, 0(x10)   # R
+            0x00850123, // sb x8, 1(x10)   # G
+            0x009501A3, // sb x9, 2(x10)   # B
+            0x0FF00713, // addi x14, x0, 255
+            0x00E50223, // sb x14, 3(x10)  # A = 255
+            // x4++
+            0x00120213, // addi x4, x4, 1
+            // if (x4 < max_pixels) goto PIXEL_LOOP
+            0xFE524CE3, // blt x4, x5, PIXEL_LOOP (-28 bytes)
+            // x3++ (increment frame counter)
+            0x00118193, // addi x3, x3, 1
+            // goto LOOP
+            0xFC5FF06F, // jal x0, LOOP (-60 bytes)
+        ]);
+
+        cpu
+    }
+
+    fn load_program(&mut self, words: &[u32]) {
+        for (i, &word) in words.iter().enumerate() {
+            let addr = i * 4;
+            self.ram[addr..addr + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn read_mem(&self, addr: u32, framebuffer: &[u8]) -> u32 {
+        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
+            let fb_offset = (addr - FB_START) as usize;
+            if fb_offset < framebuffer.len() {
+                return framebuffer[fb_offset] as u32;
+            }
+        } else if (addr as usize) < RAM_SIZE - 3 {
+            return u32::from_le_bytes([
+                self.ram[addr as usize],
+                self.ram[addr as usize + 1],
+                self.ram[addr as usize + 2],
+                self.ram[addr as usize + 3],
+            ]);
+        }
+        0
+    }
+
+    fn read_byte(&self, addr: u32, framebuffer: &[u8]) -> u8 {
+        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
+            let fb_offset = (addr - FB_START) as usize;
+            if fb_offset < framebuffer.len() {
+                return framebuffer[fb_offset];
+            }
+        } else if (addr as usize) < RAM_SIZE {
+            return self.ram[addr as usize];
+        }
+        0
+    }
+
+    fn write_mem(&mut self, addr: u32, value: u32, framebuffer: &mut [u8]) {
+        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 - 3 {
+            let fb_offset = (addr - FB_START) as usize;
+            if fb_offset + 3 < framebuffer.len() {
+                framebuffer[fb_offset..fb_offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        } else if (addr as usize) < RAM_SIZE - 3 {
+            self.ram[addr as usize..addr as usize + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn write_byte(&mut self, addr: u32, value: u8, framebuffer: &mut [u8]) {
+        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
+            let fb_offset = (addr - FB_START) as usize;
+            if fb_offset < framebuffer.len() {
+                framebuffer[fb_offset] = value;
+            }
+        } else if (addr as usize) < RAM_SIZE {
+            self.ram[addr as usize] = value;
+        }
+    }
+
+    fn step(&mut self, framebuffer: &mut [u8]) {
+        if self.pc as usize >= RAM_SIZE - 3 {
+            self.pc = 0;
+            return;
+        }
+
+        let inst = self.read_mem(self.pc, framebuffer);
+        let opcode = inst & 0x7F;
+        let rd = ((inst >> 7) & 0x1F) as usize;
+        let funct3 = (inst >> 12) & 0x7;
+        let rs1 = ((inst >> 15) & 0x1F) as usize;
+        let rs2 = ((inst >> 20) & 0x1F) as usize;
+        let funct7 = inst >> 25;
+
+        self.pc += 4;
+
+        match opcode {
+            0x37 => {
+                // LUI
+                let imm = inst & 0xFFFFF000;
+                if rd != 0 {
+                    self.regs[rd] = imm;
+                }
+            }
+            0x17 => {
+                // AUIPC
+                let imm = inst & 0xFFFFF000;
+                if rd != 0 {
+                    self.regs[rd] = self.pc.wrapping_sub(4).wrapping_add(imm);
+                }
+            }
+            0x6F => {
+                // JAL
+                let imm = (
+                    ((inst >> 31) << 20) | // imm[20]
+                    (((inst >> 12) & 0xFF) << 12) | // imm[19:12]
+                    (((inst >> 20) & 0x1) << 11) | // imm[11]
+                    (((inst >> 21) & 0x3FF) << 1)
+                    // imm[10:1]
+                ) as i32;
+                let offset = if imm & 0x100000 != 0 {
+                    imm | 0xFFE00000u32 as i32
+                } else {
+                    imm
+                };
+                if rd != 0 {
+                    self.regs[rd] = self.pc;
+                }
+                self.pc = self.pc.wrapping_sub(4).wrapping_add(offset as u32);
+            }
+            0x67 => {
+                // JALR
+                let imm = ((inst as i32) >> 20) as u32;
+                let target = self.regs[rs1].wrapping_add(imm) & !1;
+                if rd != 0 {
+                    self.regs[rd] = self.pc;
+                }
+                self.pc = target;
+            }
+            0x63 => {
+                // Branch
+                let imm = (((inst >> 31) << 12)
+                    | (((inst >> 7) & 0x1) << 11)
+                    | (((inst >> 25) & 0x3F) << 5)
+                    | (((inst >> 8) & 0xF) << 1)) as i32;
+                let offset = if imm & 0x1000 != 0 {
+                    imm | 0xFFFFE000u32 as i32
+                } else {
+                    imm
+                };
+
+                let branch = match funct3 {
+                    0x0 => self.regs[rs1] == self.regs[rs2], // BEQ
+                    0x1 => self.regs[rs1] != self.regs[rs2], // BNE
+                    0x4 => (self.regs[rs1] as i32) < (self.regs[rs2] as i32), // BLT
+                    0x5 => (self.regs[rs1] as i32) >= (self.regs[rs2] as i32), // BGE
+                    0x6 => self.regs[rs1] < self.regs[rs2],  // BLTU
+                    0x7 => self.regs[rs1] >= self.regs[rs2], // BGEU
+                    _ => false,
+                };
+
+                if branch {
+                    self.pc = self.pc.wrapping_sub(4).wrapping_add(offset as u32);
+                }
+            }
+            0x03 => {
+                // Load
+                let imm = ((inst as i32) >> 20) as u32;
+                let addr = self.regs[rs1].wrapping_add(imm);
+                let value = match funct3 {
+                    0x0 => (self.read_byte(addr, framebuffer) as i8) as u32, // LB
+                    0x1 => unimplemented!(),                                 // LH
+                    0x2 => self.read_mem(addr, framebuffer),                 // LW
+                    0x4 => self.read_byte(addr, framebuffer) as u32,         // LBU
+                    0x5 => unimplemented!(),                                 // LHU
+                    _ => 0,
+                };
+                if rd != 0 {
+                    self.regs[rd] = value;
+                }
+            }
+            0x23 => {
+                // Store
+                let imm = (((inst >> 25) & 0x7F) << 5) | ((inst >> 7) & 0x1F);
+                let addr = self.regs[rs1].wrapping_add(imm);
+                match funct3 {
+                    0x0 => self.write_byte(addr, self.regs[rs2] as u8, framebuffer), // SB
+                    0x1 => unimplemented!(),                                         // SH
+                    0x2 => self.write_mem(addr, self.regs[rs2], framebuffer),        // SW
+                    _ => {}
+                }
+            }
+            0x13 => {
+                // I-type ALU
+                let imm = ((inst as i32) >> 20) as u32;
+                let result = match funct3 {
+                    0x0 => self.regs[rs1].wrapping_add(imm), // ADDI
+                    0x1 => self.regs[rs1] << (imm & 0x1F),   // SLLI
+                    0x2 => {
+                        if (self.regs[rs1] as i32) < (imm as i32) {
+                            1
+                        } else {
+                            0
+                        }
+                    } // SLTI
+                    0x3 => {
+                        if self.regs[rs1] < imm {
+                            1
+                        } else {
+                            0
+                        }
+                    } // SLTIU
+                    0x4 => self.regs[rs1] ^ imm,             // XORI
+                    0x5 => {
+                        if funct7 == 0x20 {
+                            ((self.regs[rs1] as i32) >> (imm & 0x1F)) as u32 // SRAI
+                        } else {
+                            self.regs[rs1] >> (imm & 0x1F) // SRLI
+                        }
+                    }
+                    0x6 => self.regs[rs1] | imm, // ORI
+                    0x7 => self.regs[rs1] & imm, // ANDI
+                    _ => 0,
+                };
+                if rd != 0 {
+                    self.regs[rd] = result;
+                }
+            }
+            0x33 => {
+                // R-type ALU
+                let result = match (funct3, funct7) {
+                    (0x0, 0x00) => self.regs[rs1].wrapping_add(self.regs[rs2]), // ADD
+                    (0x0, 0x20) => self.regs[rs1].wrapping_sub(self.regs[rs2]), // SUB
+                    (0x1, 0x00) => self.regs[rs1] << (self.regs[rs2] & 0x1F),   // SLL
+                    (0x2, 0x00) => {
+                        if (self.regs[rs1] as i32) < (self.regs[rs2] as i32) {
+                            1
+                        } else {
+                            0
+                        }
+                    } // SLT
+                    (0x3, 0x00) => {
+                        if self.regs[rs1] < self.regs[rs2] {
+                            1
+                        } else {
+                            0
+                        }
+                    } // SLTU
+                    (0x4, 0x00) => self.regs[rs1] ^ self.regs[rs2],             // XOR
+                    (0x5, 0x00) => self.regs[rs1] >> (self.regs[rs2] & 0x1F),   // SRL
+                    (0x5, 0x20) => ((self.regs[rs1] as i32) >> (self.regs[rs2] & 0x1F)) as u32, // SRA
+                    (0x6, 0x00) => self.regs[rs1] | self.regs[rs2], // OR
+                    (0x7, 0x00) => self.regs[rs1] & self.regs[rs2], // AND
+                    _ => 0,
+                };
+                if rd != 0 {
+                    self.regs[rd] = result;
+                }
+            }
+            _ => {} // Unknown instruction
+        }
+
+        self.regs[0] = 0; // x0 is always 0
+    }
+}
 
 struct App {
     ctx: CanvasRenderingContext2d,
-    frame: u32,
+    framebuffer: Vec<u8>,
+    cpu: RiscVCpu,
     keys_pressed: HashSet<String>,
-    mouse_x: i32,
-    mouse_y: i32,
-    mouse_buttons: u16,
+    cycles_per_frame: u32,
 }
 
 impl App {
     fn new(ctx: CanvasRenderingContext2d) -> Self {
         Self {
             ctx,
-            frame: 0,
+            framebuffer: vec![0; FB_SIZE],
+            cpu: RiscVCpu::new(),
             keys_pressed: HashSet::new(),
-            mouse_x: 0,
-            mouse_y: 0,
-            mouse_buttons: 0,
+            cycles_per_frame: 1000, // Execute 1000 instructions per frame
         }
     }
 
     fn render(&mut self) -> Result<(), JsValue> {
-        let mut data = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
-
-        // Example: Change colors based on input
-        let red_shift = if self.keys_pressed.contains("ArrowLeft") {
-            128
-        } else {
-            0
-        };
-        let green_shift = if self.keys_pressed.contains("ArrowRight") {
-            128
-        } else {
-            0
-        };
-        let blue_shift = if self.mouse_buttons & 1 != 0 { 128 } else { 0 }; // Left mouse button
-
-        let time = self.frame as f32 * 0.02;
-
-        for y in 0..HEIGHT {
-            for x in 0..WIDTH {
-                let i = ((y * WIDTH + x) * 4) as usize;
-
-                let fx = x as f32 / WIDTH as f32;
-                let fy = y as f32 / HEIGHT as f32;
-
-                // Draw a cursor at mouse position
-                let dx = x as i32 - self.mouse_x;
-                let dy = y as i32 - self.mouse_y;
-                let dist_sq = dx * dx + dy * dy;
-                let is_cursor = dist_sq < 100; // 10 pixel radius
-
-                if is_cursor {
-                    data[i] = 255;
-                    data[i + 1] = 255;
-                    data[i + 2] = 255;
-                } else {
-                    data[i] = ((fx * 255.0 + time.sin() * 128.0) as u8).wrapping_add(red_shift);
-                    data[i + 1] =
-                        ((fy * 255.0 + (time * 1.3).cos() * 128.0) as u8).wrapping_add(green_shift);
-                    data[i + 2] = (((time * 0.7).sin() * 128.0) as u8).wrapping_add(blue_shift);
-                }
-                data[i + 3] = 255;
-            }
+        // Execute CPU for one frame
+        for _ in 0..self.cycles_per_frame {
+            self.cpu.step(&mut self.framebuffer);
         }
 
+        // Upload framebuffer to canvas
         let image_data = ImageData::new_with_u8_clamped_array_and_sh(
-            wasm_bindgen::Clamped(&data),
+            wasm_bindgen::Clamped(&self.framebuffer),
             WIDTH,
             HEIGHT,
         )?;
 
         self.ctx.put_image_data(&image_data, 0.0, 0.0)?;
-        self.frame += 1;
 
         Ok(())
     }
@@ -129,6 +398,9 @@ fn setup_app(
         .unwrap()
         .dyn_into::<CanvasRenderingContext2d>()?;
 
+    // Disable image smoothing for crisp pixels
+    ctx.set_image_smoothing_enabled(false);
+
     body.append_child(&canvas)?;
 
     // Create input field
@@ -136,7 +408,7 @@ fn setup_app(
         .create_element("input")?
         .dyn_into::<HtmlInputElement>()?;
     input.set_type("text");
-    input.set_placeholder("Type something...");
+    input.set_placeholder("RISC-V RV32I Emulator Running...");
     input.set_id("text-input");
 
     // Load saved value
@@ -162,17 +434,20 @@ fn setup_app(
     // Add styles
     let style = document.create_element("style")?;
     style.set_text_content(Some(
-        "body { font-family: system-ui; padding: 20px; background: #222; }
+        "body { font-family: system-ui; padding: 20px; background: #1a1a1a; }
          #pixel-canvas { 
              display: block; 
              border: 2px solid #555; 
              margin-bottom: 20px;
-             cursor: crosshair;
+             image-rendering: pixelated;
+             image-rendering: crisp-edges;
+             width: 640px;
+             height: 480px;
          }
          #text-input { 
              padding: 10px; 
-             font-size: 16px; 
-             width: 300px; 
+             font-size: 14px; 
+             width: 620px; 
              border: 2px solid #555;
              border-radius: 4px;
              background: #333;
@@ -189,9 +464,6 @@ fn setup_app(
     // Setup keyboard events
     setup_keyboard_events(document, app.clone())?;
 
-    // Setup mouse events
-    setup_mouse_events(&canvas, app.clone())?;
-
     start_animation_loop(window.clone(), app)?;
 
     Ok(())
@@ -201,7 +473,6 @@ fn setup_keyboard_events(document: &Document, app: Rc<RefCell<App>>) -> Result<(
     // Keydown
     let app_clone = app.clone();
     let keydown = Closure::wrap(Box::new(move |e: KeyboardEvent| {
-        e.prevent_default(); // Prevent scrolling, etc.
         let key = e.key();
         app_clone.borrow_mut().keys_pressed.insert(key);
     }) as Box<dyn FnMut(_)>);
@@ -218,39 +489,6 @@ fn setup_keyboard_events(document: &Document, app: Rc<RefCell<App>>) -> Result<(
 
     document.add_event_listener_with_callback("keyup", keyup.as_ref().unchecked_ref())?;
     keyup.forget();
-
-    Ok(())
-}
-
-fn setup_mouse_events(canvas: &HtmlCanvasElement, app: Rc<RefCell<App>>) -> Result<(), JsValue> {
-    // Mouse move
-    let app_clone = app.clone();
-    let mousemove = Closure::wrap(Box::new(move |e: MouseEvent| {
-        let mut app = app_clone.borrow_mut();
-        app.mouse_x = e.offset_x();
-        app.mouse_y = e.offset_y();
-    }) as Box<dyn FnMut(_)>);
-
-    canvas.add_event_listener_with_callback("mousemove", mousemove.as_ref().unchecked_ref())?;
-    mousemove.forget();
-
-    // Mouse down
-    let app_clone = app.clone();
-    let mousedown = Closure::wrap(Box::new(move |e: MouseEvent| {
-        app_clone.borrow_mut().mouse_buttons = e.buttons();
-    }) as Box<dyn FnMut(_)>);
-
-    canvas.add_event_listener_with_callback("mousedown", mousedown.as_ref().unchecked_ref())?;
-    mousedown.forget();
-
-    // Mouse up
-    let app_clone = app.clone();
-    let mouseup = Closure::wrap(Box::new(move |e: MouseEvent| {
-        app_clone.borrow_mut().mouse_buttons = e.buttons();
-    }) as Box<dyn FnMut(_)>);
-
-    canvas.add_event_listener_with_callback("mouseup", mouseup.as_ref().unchecked_ref())?;
-    mouseup.forget();
 
     Ok(())
 }
