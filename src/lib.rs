@@ -332,7 +332,7 @@ struct App {
     framebuffer: Vec<u8>,
     cpu: RiscVCpu,
     keys_pressed: HashSet<String>,
-    cycles_per_frame: u32,
+    last_render: f64,
 }
 
 impl App {
@@ -342,24 +342,32 @@ impl App {
             framebuffer: vec![0; FB_SIZE],
             cpu: RiscVCpu::new(),
             keys_pressed: HashSet::new(),
-            cycles_per_frame: 1000, // Execute 1000 instructions per frame
+            last_render: 0.0,
         }
     }
 
-    fn render(&mut self) -> Result<(), JsValue> {
-        // Execute CPU for one frame
-        for _ in 0..self.cycles_per_frame {
+    fn update(&mut self, now: f64) -> Result<(), JsValue> {
+        // Run CPU as fast as possible until it's time to render
+        // Execute in batches to avoid blocking too long
+        const BATCH_SIZE: u32 = 10000;
+        const RENDER_INTERVAL_MS: f64 = 16.67; // ~60 FPS
+
+        // Execute many instructions between frames
+        for _ in 0..BATCH_SIZE {
             self.cpu.step(&mut self.framebuffer);
         }
 
-        // Upload framebuffer to canvas
-        let image_data = ImageData::new_with_u8_clamped_array_and_sh(
-            wasm_bindgen::Clamped(&self.framebuffer),
-            WIDTH,
-            HEIGHT,
-        )?;
+        // Only update display every ~16ms
+        if now - self.last_render >= RENDER_INTERVAL_MS {
+            let image_data = ImageData::new_with_u8_clamped_array_and_sh(
+                wasm_bindgen::Clamped(&self.framebuffer),
+                WIDTH,
+                HEIGHT,
+            )?;
 
-        self.ctx.put_image_data(&image_data, 0.0, 0.0)?;
+            self.ctx.put_image_data(&image_data, 0.0, 0.0)?;
+            self.last_render = now;
+        }
 
         Ok(())
     }
