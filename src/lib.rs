@@ -1,14 +1,16 @@
 // Cargo.toml dependencies:
 // [dependencies]
 // wasm-bindgen = "0.2"
-// web-sys = { version = "0.3", features = ["Document", "Element", "HtmlInputElement", "HtmlHeadElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "Window", "Storage", "Event", "EventTarget"] }
+// web-sys = { version = "0.3", features = ["Document", "Element", "HtmlInputElement", "HtmlHeadElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "Window", "Storage", "Event", "EventTarget", "KeyboardEvent", "MouseEvent"] }
 // console_error_panic_hook = "0.1"
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    CanvasRenderingContext2d, Document, HtmlCanvasElement, HtmlInputElement, ImageData, Storage,
+    CanvasRenderingContext2d, Document, HtmlCanvasElement, HtmlInputElement, ImageData,
+    KeyboardEvent, MouseEvent, Storage,
 };
 
 const STORAGE_KEY: &str = "persistent_text";
@@ -18,17 +20,40 @@ const HEIGHT: u32 = 400;
 struct App {
     ctx: CanvasRenderingContext2d,
     frame: u32,
+    keys_pressed: HashSet<String>,
+    mouse_x: i32,
+    mouse_y: i32,
+    mouse_buttons: u16,
 }
 
 impl App {
     fn new(ctx: CanvasRenderingContext2d) -> Self {
-        Self { ctx, frame: 0 }
+        Self {
+            ctx,
+            frame: 0,
+            keys_pressed: HashSet::new(),
+            mouse_x: 0,
+            mouse_y: 0,
+            mouse_buttons: 0,
+        }
     }
 
     fn render(&mut self) -> Result<(), JsValue> {
         let mut data = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
 
-        // Animated gradient based on frame count
+        // Example: Change colors based on input
+        let red_shift = if self.keys_pressed.contains("ArrowLeft") {
+            128
+        } else {
+            0
+        };
+        let green_shift = if self.keys_pressed.contains("ArrowRight") {
+            128
+        } else {
+            0
+        };
+        let blue_shift = if self.mouse_buttons & 1 != 0 { 128 } else { 0 }; // Left mouse button
+
         let time = self.frame as f32 * 0.02;
 
         for y in 0..HEIGHT {
@@ -38,10 +63,22 @@ impl App {
                 let fx = x as f32 / WIDTH as f32;
                 let fy = y as f32 / HEIGHT as f32;
 
-                // Animated color waves
-                data[i] = ((fx * 255.0 + time.sin() * 128.0) as u8).wrapping_add(128);
-                data[i + 1] = ((fy * 255.0 + (time * 1.3).cos() * 128.0) as u8).wrapping_add(128);
-                data[i + 2] = (((time * 0.7).sin() * 128.0) as u8).wrapping_add(128);
+                // Draw a cursor at mouse position
+                let dx = x as i32 - self.mouse_x;
+                let dy = y as i32 - self.mouse_y;
+                let dist_sq = dx * dx + dy * dy;
+                let is_cursor = dist_sq < 100; // 10 pixel radius
+
+                if is_cursor {
+                    data[i] = 255;
+                    data[i + 1] = 255;
+                    data[i + 2] = 255;
+                } else {
+                    data[i] = ((fx * 255.0 + time.sin() * 128.0) as u8).wrapping_add(red_shift);
+                    data[i + 1] =
+                        ((fy * 255.0 + (time * 1.3).cos() * 128.0) as u8).wrapping_add(green_shift);
+                    data[i + 2] = (((time * 0.7).sin() * 128.0) as u8).wrapping_add(blue_shift);
+                }
                 data[i + 3] = 255;
             }
         }
@@ -130,6 +167,7 @@ fn setup_app(
              display: block; 
              border: 2px solid #555; 
              margin-bottom: 20px;
+             cursor: crosshair;
          }
          #text-input { 
              padding: 10px; 
@@ -147,7 +185,72 @@ fn setup_app(
 
     // Start animation loop
     let app = Rc::new(RefCell::new(App::new(ctx)));
+
+    // Setup keyboard events
+    setup_keyboard_events(document, app.clone())?;
+
+    // Setup mouse events
+    setup_mouse_events(&canvas, app.clone())?;
+
     start_animation_loop(window.clone(), app)?;
+
+    Ok(())
+}
+
+fn setup_keyboard_events(document: &Document, app: Rc<RefCell<App>>) -> Result<(), JsValue> {
+    // Keydown
+    let app_clone = app.clone();
+    let keydown = Closure::wrap(Box::new(move |e: KeyboardEvent| {
+        e.prevent_default(); // Prevent scrolling, etc.
+        let key = e.key();
+        app_clone.borrow_mut().keys_pressed.insert(key);
+    }) as Box<dyn FnMut(_)>);
+
+    document.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref())?;
+    keydown.forget();
+
+    // Keyup
+    let app_clone = app.clone();
+    let keyup = Closure::wrap(Box::new(move |e: KeyboardEvent| {
+        let key = e.key();
+        app_clone.borrow_mut().keys_pressed.remove(&key);
+    }) as Box<dyn FnMut(_)>);
+
+    document.add_event_listener_with_callback("keyup", keyup.as_ref().unchecked_ref())?;
+    keyup.forget();
+
+    Ok(())
+}
+
+fn setup_mouse_events(canvas: &HtmlCanvasElement, app: Rc<RefCell<App>>) -> Result<(), JsValue> {
+    // Mouse move
+    let app_clone = app.clone();
+    let mousemove = Closure::wrap(Box::new(move |e: MouseEvent| {
+        let mut app = app_clone.borrow_mut();
+        app.mouse_x = e.offset_x();
+        app.mouse_y = e.offset_y();
+    }) as Box<dyn FnMut(_)>);
+
+    canvas.add_event_listener_with_callback("mousemove", mousemove.as_ref().unchecked_ref())?;
+    mousemove.forget();
+
+    // Mouse down
+    let app_clone = app.clone();
+    let mousedown = Closure::wrap(Box::new(move |e: MouseEvent| {
+        app_clone.borrow_mut().mouse_buttons = e.buttons();
+    }) as Box<dyn FnMut(_)>);
+
+    canvas.add_event_listener_with_callback("mousedown", mousedown.as_ref().unchecked_ref())?;
+    mousedown.forget();
+
+    // Mouse up
+    let app_clone = app.clone();
+    let mouseup = Closure::wrap(Box::new(move |e: MouseEvent| {
+        app_clone.borrow_mut().mouse_buttons = e.buttons();
+    }) as Box<dyn FnMut(_)>);
+
+    canvas.add_event_listener_with_callback("mouseup", mouseup.as_ref().unchecked_ref())?;
+    mouseup.forget();
 
     Ok(())
 }
