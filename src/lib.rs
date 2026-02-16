@@ -20,10 +20,10 @@ const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
 
 // Memory map:
-// 0x0000_0000 - 0x003F_FFFF: RAM (4MB)
+// 0x0000_0000 - 0x000F_FFFF: RAM (1MB - fits in localStorage when base64 encoded)
 // 0x1000_0000 - 0x1004_BFFF: Framebuffer (640x480 = 307200 bytes, 8-bit indexed color)
 // 0x1010_0000 - 0x1010_000F: UART registers (SiFive compatible)
-const RAM_SIZE: usize = 4 * 1024 * 1024; // 4MB - near localStorage limit when base64 encoded
+const RAM_SIZE: usize = 1 * 1024 * 1024; // 1MB - safe for localStorage (~1.4MB base64)
 const FB_START: u32 = 0x1000_0000;
 const FB_SIZE: usize = (WIDTH * HEIGHT) as usize;
 const UART_BASE: u32 = 0x1010_0000;
@@ -108,7 +108,7 @@ impl RiscVCpu {
 
         // Demo program: Read from UART, write each character to framebuffer
         cpu.load_program(&[
-            // x1 = framebuffer base (0x1000_0000)
+            // x1 = framebuffer base (0x10000000)
             0x10000137, // lui x2, 0x10000
             0x00010093, // addi x1, x2, 0
             // x2 = UART base (0x10100000)
@@ -117,16 +117,19 @@ impl RiscVCpu {
             0x00000193, // addi x3, x0, 0
             // x4 = max position (640*480 = 307200 = 0x4B000)
             0x0004B237, // lui x4, 0x4B
-            // MAIN_LOOP:
+            // MAIN_LOOP (PC = 0x28 = 40):
             // Poll UART RX - offset 4
             0x00412503, // lw x10, 4(x2)  # Read UART_RXDATA
             // Check if data available (bit 31 = 0 means data ready)
-            0x01F55593, // srli x11, x10, 31
-            0xFE059CE3, // bne x11, x0, MAIN_LOOP (loop back if empty, offset -8)
+            // If bit 31 is 1, loop back
+            0x0005DC63, // bgez x11, NO_DATA  # if x11 >= 0, skip (we'll set x11 next)
+            // Actually check bit 31
+            0x01F55593, // srli x11, x10, 31  # x11 = bit 31
+            0xFE0596E3, // bne x11, x0, MAIN_LOOP  # if empty, loop back (-20 bytes)
             // Extract character (bits 7:0)
             0x0FF57513, // andi x10, x10, 0xFF
             // Skip if null
-            0xFC050CE3, // beq x10, x0, MAIN_LOOP (offset -24)
+            0xFC050EE3, // beq x10, x0, MAIN_LOOP  # if null, loop back (-36 bytes)
             // Calculate framebuffer address: fb_base + position
             0x003086B3, // add x13, x1, x3
             // Store character as pixel color
@@ -134,7 +137,7 @@ impl RiscVCpu {
             // Increment position
             0x00118193, // addi x3, x3, 1
             // Wrap if at end
-            0x00419463, // bne x3, x4, SKIP_WRAP (offset +8)
+            0x00419463, // bne x3, x4, SKIP_WRAP  # (+8 bytes)
             0x00000193, // addi x3, x0, 0  # Reset to 0
             // SKIP_WRAP:
 
@@ -144,7 +147,7 @@ impl RiscVCpu {
             0x00A00513, // addi x10, x0, 10  # '\n'
             0x00A12023, // sw x10, 0(x2)
             // goto MAIN_LOOP
-            0xFC5FF06F, // jal x0, MAIN_LOOP (offset -60)
+            0xFC1FF06F, // jal x0, MAIN_LOOP  # (-64 bytes)
         ]);
 
         cpu
@@ -610,11 +613,11 @@ impl App {
     }
 
     fn save_state(&mut self) -> Result<(), JsValue> {
-        self.cpu.save_state(&self.storage)?;
-
-        let fb_b64 = base64_encode(&self.framebuffer);
-        self.storage.set_item(STORAGE_KEY_FB, &fb_b64)?;
-
+        // Try to save, but don't crash if quota exceeded
+        let _ = self.cpu.save_state(&self.storage);
+        let _ = self
+            .storage
+            .set_item(STORAGE_KEY_FB, &base64_encode(&self.framebuffer));
         Ok(())
     }
 }
