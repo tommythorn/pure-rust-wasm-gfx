@@ -1,11 +1,11 @@
 // Cargo.toml dependencies:
 // [dependencies]
 // wasm-bindgen = "0.2"
-// web-sys = { version = "0.3", features = ["Document", "Element", "HtmlInputElement", "HtmlHeadElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "Window", "Storage", "Event", "EventTarget", "KeyboardEvent", "MouseEvent"] }
+// web-sys = { version = "0.3", features = ["Document", "Element", "HtmlInputElement", "HtmlHeadElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "Window", "Storage", "Event", "EventTarget", "KeyboardEvent", "MouseEvent", "console"] }
 // console_error_panic_hook = "0.1"
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use web_sys::{
@@ -14,15 +14,83 @@ use web_sys::{
 };
 
 const STORAGE_KEY: &str = "persistent_text";
-const WIDTH: u32 = 160; // Smaller for demo
-const HEIGHT: u32 = 120;
+const STORAGE_KEY_CPU: &str = "cpu_state";
+const STORAGE_KEY_FB: &str = "framebuffer";
+const WIDTH: u32 = 640;
+const HEIGHT: u32 = 480;
 
 // Memory map:
-// 0x0000_0000 - 0x0000_3FFF: RAM (16KB)
-// 0x1000_0000 - 0x1000_4AFF: Framebuffer (160x120x4 = 76800 bytes)
-const RAM_SIZE: usize = 16384;
+// 0x0000_0000 - 0x003F_FFFF: RAM (4MB)
+// 0x1000_0000 - 0x1004_BFFF: Framebuffer (640x480 = 307200 bytes, 8-bit indexed color)
+// 0x1010_0000 - 0x1010_000F: UART registers (SiFive compatible)
+const RAM_SIZE: usize = 4 * 1024 * 1024; // 4MB - near localStorage limit when base64 encoded
 const FB_START: u32 = 0x1000_0000;
-const FB_SIZE: usize = (WIDTH * HEIGHT * 4) as usize;
+const FB_SIZE: usize = (WIDTH * HEIGHT) as usize;
+const UART_BASE: u32 = 0x1010_0000;
+
+// UART register offsets (SiFive UART)
+const UART_TXDATA: u32 = 0x00; // Transmit data register
+const UART_RXDATA: u32 = 0x04; // Receive data register
+const UART_TXCTRL: u32 = 0x08; // Transmit control register
+const UART_RXCTRL: u32 = 0x0C; // Receive control register
+
+struct Uart {
+    rx_queue: VecDeque<u8>,
+    tx_buffer: String,
+}
+
+impl Uart {
+    fn new() -> Self {
+        Self {
+            rx_queue: VecDeque::new(),
+            tx_buffer: String::new(),
+        }
+    }
+
+    fn push_char(&mut self, c: char) {
+        if c.is_ascii() {
+            self.rx_queue.push_back(c as u8);
+        }
+    }
+
+    fn read_rxdata(&mut self) -> u32 {
+        if let Some(byte) = self.rx_queue.pop_front() {
+            byte as u32
+        } else {
+            0x8000_0000 // Bit 31 set = empty
+        }
+    }
+
+    fn write_txdata(&mut self, value: u32) {
+        let byte = (value & 0xFF) as u8;
+        if byte == b'\n' {
+            // Only log non-empty lines
+            if !self.tx_buffer.is_empty() {
+                web_sys::console::log_1(&format!("UART: {}", self.tx_buffer).into());
+                self.tx_buffer.clear();
+            }
+        } else if byte.is_ascii() && !byte.is_ascii_control() {
+            self.tx_buffer.push(byte as char);
+        }
+    }
+
+    fn read_reg(&mut self, offset: u32) -> u32 {
+        match offset {
+            UART_RXDATA => self.read_rxdata(),
+            UART_TXDATA => 0, // TX always ready
+            UART_TXCTRL => 0,
+            UART_RXCTRL => 0,
+            _ => 0,
+        }
+    }
+
+    fn write_reg(&mut self, offset: u32, value: u32) {
+        match offset {
+            UART_TXDATA => self.write_txdata(value),
+            _ => {}
+        }
+    }
+}
 
 struct RiscVCpu {
     regs: [u32; 32],
@@ -38,49 +106,85 @@ impl RiscVCpu {
             ram: vec![0; RAM_SIZE],
         };
 
-        // Load demo program (draws animated pattern)
+        // Demo program: Read from UART, write each character to framebuffer
         cpu.load_program(&[
             // x1 = framebuffer base (0x1000_0000)
             0x10000137, // lui x2, 0x10000
             0x00010093, // addi x1, x2, 0
-            // x3 = frame counter (starts at 0)
+            // x2 = UART base (0x10100000)
+            0x10100137, // lui x2, 0x10100
+            // x3 = current write position (starts at 0)
             0x00000193, // addi x3, x0, 0
-            // LOOP: x4 = pixel index (0 to WIDTH*HEIGHT)
-            0x00000213, // addi x4, x0, 0
-            // x5 = max pixels (WIDTH * HEIGHT = 19200)
-            0x00004B37, // lui x6, 0x4B00 (gives us 19200 when shifted)
-            0x00030293, // addi x5, x6, 0
-            // PIXEL_LOOP:
-            // Calculate color based on position and frame
-            // red = (x4 & 0xFF) + x3
-            0x0FF27393, // andi x7, x4, 0xFF
-            0x003383B3, // add x7, x7, x3
-            // green = ((x4 >> 4) & 0xFF)
-            0x00425413, // srli x8, x4, 4
-            0x0FF47413, // andi x8, x8, 0xFF
-            // blue = ((x4 >> 8) & 0xFF)
-            0x00825493, // srli x9, x4, 8
-            0x0FF4F493, // andi x9, x9, 0xFF
-            // Calculate framebuffer address: fb_base + (pixel * 4)
-            0x00221513, // slli x10, x4, 2
-            0x00A08533, // add x10, x1, x10
-            // Store RGBA bytes
-            0x00750023, // sb x7, 0(x10)   # R
-            0x00850123, // sb x8, 1(x10)   # G
-            0x009501A3, // sb x9, 2(x10)   # B
-            0x0FF00713, // addi x14, x0, 255
-            0x00E50223, // sb x14, 3(x10)  # A = 255
-            // x4++
-            0x00120213, // addi x4, x4, 1
-            // if (x4 < max_pixels) goto PIXEL_LOOP
-            0xFE524CE3, // blt x4, x5, PIXEL_LOOP (-28 bytes)
-            // x3++ (increment frame counter)
+            // x4 = max position (640*480 = 307200 = 0x4B000)
+            0x0004B237, // lui x4, 0x4B
+            // MAIN_LOOP:
+            // Poll UART RX - offset 4
+            0x00412503, // lw x10, 4(x2)  # Read UART_RXDATA
+            // Check if data available (bit 31 = 0 means data ready)
+            0x01F55593, // srli x11, x10, 31
+            0xFE059CE3, // bne x11, x0, MAIN_LOOP (loop back if empty, offset -8)
+            // Extract character (bits 7:0)
+            0x0FF57513, // andi x10, x10, 0xFF
+            // Skip if null
+            0xFC050CE3, // beq x10, x0, MAIN_LOOP (offset -24)
+            // Calculate framebuffer address: fb_base + position
+            0x003086B3, // add x13, x1, x3
+            // Store character as pixel color
+            0x00A68023, // sb x10, 0(x13)
+            // Increment position
             0x00118193, // addi x3, x3, 1
-            // goto LOOP
-            0xFC5FF06F, // jal x0, LOOP (-60 bytes)
+            // Wrap if at end
+            0x00419463, // bne x3, x4, SKIP_WRAP (offset +8)
+            0x00000193, // addi x3, x0, 0  # Reset to 0
+            // SKIP_WRAP:
+
+            // Echo character back to UART TX - offset 0
+            0x00A12023, // sw x10, 0(x2)  # Write UART_TXDATA
+            // Add newline after each char
+            0x00A00513, // addi x10, x0, 10  # '\n'
+            0x00A12023, // sw x10, 0(x2)
+            // goto MAIN_LOOP
+            0xFC5FF06F, // jal x0, MAIN_LOOP (offset -60)
         ]);
 
         cpu
+    }
+
+    fn save_state(&self, storage: &Storage) -> Result<(), JsValue> {
+        let state = format!(
+            r#"{{"pc":{},"regs":[{}]}}"#,
+            self.pc,
+            self.regs
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        storage.set_item(STORAGE_KEY_CPU, &state)?;
+
+        let ram_b64 = base64_encode(&self.ram);
+        storage.set_item("cpu_ram", &ram_b64)?;
+
+        Ok(())
+    }
+
+    fn load_state(&mut self, storage: &Storage) -> Result<bool, JsValue> {
+        if let Ok(Some(state_str)) = storage.get_item(STORAGE_KEY_CPU) {
+            if let Ok(state) = parse_cpu_state(&state_str) {
+                self.pc = state.0;
+                self.regs = state.1;
+
+                if let Ok(Some(ram_b64)) = storage.get_item("cpu_ram") {
+                    if let Some(ram) = base64_decode(&ram_b64) {
+                        if ram.len() == RAM_SIZE {
+                            self.ram = ram;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn load_program(&mut self, words: &[u32]) {
@@ -90,48 +194,63 @@ impl RiscVCpu {
         }
     }
 
-    fn read_mem(&self, addr: u32, framebuffer: &[u8]) -> u32 {
-        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
+    fn read_mem(&self, addr: u32, framebuffer: &[u8], uart: &mut Uart) -> u32 {
+        if addr >= UART_BASE && addr < UART_BASE + 0x10 {
+            uart.read_reg(addr - UART_BASE)
+        } else if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
             let fb_offset = (addr - FB_START) as usize;
             if fb_offset < framebuffer.len() {
                 return framebuffer[fb_offset] as u32;
             }
+            0
         } else if (addr as usize) < RAM_SIZE - 3 {
-            return u32::from_le_bytes([
+            u32::from_le_bytes([
                 self.ram[addr as usize],
                 self.ram[addr as usize + 1],
                 self.ram[addr as usize + 2],
                 self.ram[addr as usize + 3],
-            ]);
+            ])
+        } else {
+            0
         }
-        0
     }
 
-    fn read_byte(&self, addr: u32, framebuffer: &[u8]) -> u8 {
-        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
+    fn read_byte(&self, addr: u32, framebuffer: &[u8], uart: &mut Uart) -> u8 {
+        if addr >= UART_BASE && addr < UART_BASE + 0x10 {
+            (uart.read_reg(addr - UART_BASE) & 0xFF) as u8
+        } else if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
             let fb_offset = (addr - FB_START) as usize;
             if fb_offset < framebuffer.len() {
                 return framebuffer[fb_offset];
             }
+            0
         } else if (addr as usize) < RAM_SIZE {
-            return self.ram[addr as usize];
+            self.ram[addr as usize]
+        } else {
+            0
         }
-        0
     }
 
-    fn write_mem(&mut self, addr: u32, value: u32, framebuffer: &mut [u8]) {
-        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 - 3 {
+    fn write_mem(&mut self, addr: u32, value: u32, framebuffer: &mut [u8], uart: &mut Uart) {
+        if addr >= UART_BASE && addr < UART_BASE + 0x10 {
+            uart.write_reg(addr - UART_BASE, value);
+        } else if addr >= FB_START && addr < FB_START + FB_SIZE as u32 - 3 {
             let fb_offset = (addr - FB_START) as usize;
             if fb_offset + 3 < framebuffer.len() {
-                framebuffer[fb_offset..fb_offset + 4].copy_from_slice(&value.to_le_bytes());
+                framebuffer[fb_offset] = (value & 0xFF) as u8;
+                framebuffer[fb_offset + 1] = ((value >> 8) & 0xFF) as u8;
+                framebuffer[fb_offset + 2] = ((value >> 16) & 0xFF) as u8;
+                framebuffer[fb_offset + 3] = ((value >> 24) & 0xFF) as u8;
             }
         } else if (addr as usize) < RAM_SIZE - 3 {
             self.ram[addr as usize..addr as usize + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
 
-    fn write_byte(&mut self, addr: u32, value: u8, framebuffer: &mut [u8]) {
-        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
+    fn write_byte(&mut self, addr: u32, value: u8, framebuffer: &mut [u8], uart: &mut Uart) {
+        if addr >= UART_BASE && addr < UART_BASE + 0x10 {
+            uart.write_reg(addr - UART_BASE, value as u32);
+        } else if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
             let fb_offset = (addr - FB_START) as usize;
             if fb_offset < framebuffer.len() {
                 framebuffer[fb_offset] = value;
@@ -141,13 +260,13 @@ impl RiscVCpu {
         }
     }
 
-    fn step(&mut self, framebuffer: &mut [u8]) {
+    fn step(&mut self, framebuffer: &mut [u8], uart: &mut Uart) {
         if self.pc as usize >= RAM_SIZE - 3 {
             self.pc = 0;
             return;
         }
 
-        let inst = self.read_mem(self.pc, framebuffer);
+        let inst = self.read_mem(self.pc, framebuffer, uart);
         let opcode = inst & 0x7F;
         let rd = ((inst >> 7) & 0x1F) as usize;
         let funct3 = (inst >> 12) & 0x7;
@@ -174,13 +293,10 @@ impl RiscVCpu {
             }
             0x6F => {
                 // JAL
-                let imm = (
-                    ((inst >> 31) << 20) | // imm[20]
-                    (((inst >> 12) & 0xFF) << 12) | // imm[19:12]
-                    (((inst >> 20) & 0x1) << 11) | // imm[11]
-                    (((inst >> 21) & 0x3FF) << 1)
-                    // imm[10:1]
-                ) as i32;
+                let imm = (((inst >> 31) << 20)
+                    | (((inst >> 12) & 0xFF) << 12)
+                    | (((inst >> 20) & 0x1) << 11)
+                    | (((inst >> 21) & 0x3FF) << 1)) as i32;
                 let offset = if imm & 0x100000 != 0 {
                     imm | 0xFFE00000u32 as i32
                 } else {
@@ -231,11 +347,19 @@ impl RiscVCpu {
                 let imm = ((inst as i32) >> 20) as u32;
                 let addr = self.regs[rs1].wrapping_add(imm);
                 let value = match funct3 {
-                    0x0 => (self.read_byte(addr, framebuffer) as i8) as u32, // LB
-                    0x1 => unimplemented!(),                                 // LH
-                    0x2 => self.read_mem(addr, framebuffer),                 // LW
-                    0x4 => self.read_byte(addr, framebuffer) as u32,         // LBU
-                    0x5 => unimplemented!(),                                 // LHU
+                    0x0 => (self.read_byte(addr, framebuffer, uart) as i8) as u32, // LB
+                    0x1 => {
+                        let b0 = self.read_byte(addr, framebuffer, uart) as u32;
+                        let b1 = self.read_byte(addr + 1, framebuffer, uart) as u32;
+                        (((b1 << 8) | b0) as i16) as u32 // LH
+                    }
+                    0x2 => self.read_mem(addr, framebuffer, uart), // LW
+                    0x4 => self.read_byte(addr, framebuffer, uart) as u32, // LBU
+                    0x5 => {
+                        let b0 = self.read_byte(addr, framebuffer, uart) as u32;
+                        let b1 = self.read_byte(addr + 1, framebuffer, uart) as u32;
+                        (b1 << 8) | b0 // LHU
+                    }
                     _ => 0,
                 };
                 if rd != 0 {
@@ -247,9 +371,12 @@ impl RiscVCpu {
                 let imm = (((inst >> 25) & 0x7F) << 5) | ((inst >> 7) & 0x1F);
                 let addr = self.regs[rs1].wrapping_add(imm);
                 match funct3 {
-                    0x0 => self.write_byte(addr, self.regs[rs2] as u8, framebuffer), // SB
-                    0x1 => unimplemented!(),                                         // SH
-                    0x2 => self.write_mem(addr, self.regs[rs2], framebuffer),        // SW
+                    0x0 => self.write_byte(addr, self.regs[rs2] as u8, framebuffer, uart), // SB
+                    0x1 => {
+                        self.write_byte(addr, self.regs[rs2] as u8, framebuffer, uart);
+                        self.write_byte(addr + 1, (self.regs[rs2] >> 8) as u8, framebuffer, uart);
+                    } // SH
+                    0x2 => self.write_mem(addr, self.regs[rs2], framebuffer, uart),        // SW
                     _ => {}
                 }
             }
@@ -290,8 +417,9 @@ impl RiscVCpu {
                 }
             }
             0x33 => {
-                // R-type ALU
+                // R-type ALU and M extension
                 let result = match (funct3, funct7) {
+                    // RV32I ALU operations
                     (0x0, 0x00) => self.regs[rs1].wrapping_add(self.regs[rs2]), // ADD
                     (0x0, 0x20) => self.regs[rs1].wrapping_sub(self.regs[rs2]), // SUB
                     (0x1, 0x00) => self.regs[rs1] << (self.regs[rs2] & 0x1F),   // SLL
@@ -314,53 +442,157 @@ impl RiscVCpu {
                     (0x5, 0x20) => ((self.regs[rs1] as i32) >> (self.regs[rs2] & 0x1F)) as u32, // SRA
                     (0x6, 0x00) => self.regs[rs1] | self.regs[rs2], // OR
                     (0x7, 0x00) => self.regs[rs1] & self.regs[rs2], // AND
+
+                    // RV32M extension (multiply/divide)
+                    (0x0, 0x01) => {
+                        // MUL - lower 32 bits of rs1 * rs2
+                        ((self.regs[rs1] as i32 as i64).wrapping_mul(self.regs[rs2] as i32 as i64)
+                            & 0xFFFFFFFF) as u32
+                    }
+                    (0x1, 0x01) => {
+                        // MULH - upper 32 bits of signed rs1 * signed rs2
+                        ((self.regs[rs1] as i32 as i64).wrapping_mul(self.regs[rs2] as i32 as i64)
+                            >> 32) as u32
+                    }
+                    (0x2, 0x01) => {
+                        // MULHSU - upper 32 bits of signed rs1 * unsigned rs2
+                        let a = self.regs[rs1] as i32 as i64;
+                        let b = self.regs[rs2] as u64 as i64;
+                        (a.wrapping_mul(b) >> 32) as u32
+                    }
+                    (0x3, 0x01) => {
+                        // MULHU - upper 32 bits of unsigned rs1 * unsigned rs2
+                        ((self.regs[rs1] as u64).wrapping_mul(self.regs[rs2] as u64) >> 32) as u32
+                    }
+                    (0x4, 0x01) => {
+                        // DIV - signed divide rs1 / rs2
+                        if self.regs[rs2] == 0 {
+                            u32::MAX // Division by zero
+                        } else if self.regs[rs1] == 0x80000000 && self.regs[rs2] == u32::MAX {
+                            0x80000000 // Overflow case
+                        } else {
+                            ((self.regs[rs1] as i32).wrapping_div(self.regs[rs2] as i32)) as u32
+                        }
+                    }
+                    (0x5, 0x01) => {
+                        // DIVU - unsigned divide rs1 / rs2
+                        if self.regs[rs2] == 0 {
+                            u32::MAX
+                        } else {
+                            self.regs[rs1].wrapping_div(self.regs[rs2])
+                        }
+                    }
+                    (0x6, 0x01) => {
+                        // REM - signed remainder rs1 % rs2
+                        if self.regs[rs2] == 0 {
+                            self.regs[rs1] // Remainder by zero
+                        } else if self.regs[rs1] == 0x80000000 && self.regs[rs2] == u32::MAX {
+                            0 // Overflow case
+                        } else {
+                            ((self.regs[rs1] as i32).wrapping_rem(self.regs[rs2] as i32)) as u32
+                        }
+                    }
+                    (0x7, 0x01) => {
+                        // REMU - unsigned remainder rs1 % rs2
+                        if self.regs[rs2] == 0 {
+                            self.regs[rs1]
+                        } else {
+                            self.regs[rs1].wrapping_rem(self.regs[rs2])
+                        }
+                    }
                     _ => 0,
                 };
                 if rd != 0 {
                     self.regs[rd] = result;
                 }
             }
-            _ => {} // Unknown instruction
+            _ => {}
         }
 
-        self.regs[0] = 0; // x0 is always 0
+        self.regs[0] = 0;
     }
 }
 
 struct App {
     ctx: CanvasRenderingContext2d,
     framebuffer: Vec<u8>,
+    framebuffer_rgba: Vec<u8>,
     cpu: RiscVCpu,
+    uart: Uart,
     keys_pressed: HashSet<String>,
     last_render: f64,
+    last_save: f64,
+    storage: Storage,
 }
 
 impl App {
-    fn new(ctx: CanvasRenderingContext2d) -> Self {
+    fn new(ctx: CanvasRenderingContext2d, storage: Storage) -> Self {
+        let mut cpu = RiscVCpu::new();
+        let mut framebuffer = vec![0; FB_SIZE];
+
+        let loaded = cpu.load_state(&storage).unwrap_or(false);
+        if loaded {
+            if let Ok(Some(fb_b64)) = storage.get_item(STORAGE_KEY_FB) {
+                if let Some(fb) = base64_decode(&fb_b64) {
+                    if fb.len() == FB_SIZE {
+                        framebuffer = fb;
+                    }
+                }
+            }
+        }
+
         Self {
             ctx,
-            framebuffer: vec![0; FB_SIZE],
-            cpu: RiscVCpu::new(),
+            framebuffer,
+            framebuffer_rgba: vec![0; (WIDTH * HEIGHT * 4) as usize],
+            cpu,
+            uart: Uart::new(),
             keys_pressed: HashSet::new(),
             last_render: 0.0,
+            last_save: 0.0,
+            storage,
+        }
+    }
+
+    fn handle_keypress(&mut self, key: &str) {
+        // Send ASCII characters to UART
+        if key.len() == 1 {
+            if let Some(c) = key.chars().next() {
+                self.uart.push_char(c);
+            }
+        } else if key == "Enter" {
+            self.uart.push_char('\n');
         }
     }
 
     fn update(&mut self, now: f64) -> Result<(), JsValue> {
-        // Run CPU as fast as possible until it's time to render
-        // Execute in batches to avoid blocking too long
         const BATCH_SIZE: u32 = 10000;
-        const RENDER_INTERVAL_MS: f64 = 16.67; // ~60 FPS
+        const RENDER_INTERVAL_MS: f64 = 16.67;
+        const SAVE_INTERVAL_MS: f64 = 1000.0;
 
-        // Execute many instructions between frames
         for _ in 0..BATCH_SIZE {
-            self.cpu.step(&mut self.framebuffer);
+            self.cpu.step(&mut self.framebuffer, &mut self.uart);
         }
 
-        // Only update display every ~16ms
         if now - self.last_render >= RENDER_INTERVAL_MS {
+            // Convert 8-bit indexed to RGBA
+            for i in 0..FB_SIZE {
+                let color = self.framebuffer[i];
+                let rgba_offset = i * 4;
+
+                // RGB332 format: RRRGGGBB
+                let r = ((color >> 5) & 0x07) * 36; // 3 bits -> 0-252
+                let g = ((color >> 2) & 0x07) * 36; // 3 bits -> 0-252
+                let b = (color & 0x03) * 85; // 2 bits -> 0-255
+
+                self.framebuffer_rgba[rgba_offset] = r;
+                self.framebuffer_rgba[rgba_offset + 1] = g;
+                self.framebuffer_rgba[rgba_offset + 2] = b;
+                self.framebuffer_rgba[rgba_offset + 3] = 255;
+            }
+
             let image_data = ImageData::new_with_u8_clamped_array_and_sh(
-                wasm_bindgen::Clamped(&self.framebuffer),
+                wasm_bindgen::Clamped(&self.framebuffer_rgba),
                 WIDTH,
                 HEIGHT,
             )?;
@@ -368,6 +600,20 @@ impl App {
             self.ctx.put_image_data(&image_data, 0.0, 0.0)?;
             self.last_render = now;
         }
+
+        if now - self.last_save >= SAVE_INTERVAL_MS {
+            self.save_state()?;
+            self.last_save = now;
+        }
+
+        Ok(())
+    }
+
+    fn save_state(&mut self) -> Result<(), JsValue> {
+        self.cpu.save_state(&self.storage)?;
+
+        let fb_b64 = base64_encode(&self.framebuffer);
+        self.storage.set_item(STORAGE_KEY_FB, &fb_b64)?;
 
         Ok(())
     }
@@ -393,7 +639,6 @@ fn setup_app(
 ) -> Result<(), JsValue> {
     let body = document.body().expect("no body");
 
-    // Create canvas
     let canvas = document
         .create_element("canvas")?
         .dyn_into::<HtmlCanvasElement>()?;
@@ -406,25 +651,21 @@ fn setup_app(
         .unwrap()
         .dyn_into::<CanvasRenderingContext2d>()?;
 
-    // Disable image smoothing for crisp pixels
     ctx.set_image_smoothing_enabled(false);
 
     body.append_child(&canvas)?;
 
-    // Create input field
     let input = document
         .create_element("input")?
         .dyn_into::<HtmlInputElement>()?;
     input.set_type("text");
-    input.set_placeholder("RISC-V RV32I Emulator Running...");
+    input.set_placeholder("Type here - characters sent to UART...");
     input.set_id("text-input");
 
-    // Load saved value
     if let Ok(Some(saved)) = storage.get_item(STORAGE_KEY) {
         input.set_value(&saved);
     }
 
-    // Save on input
     let storage_clone = storage.clone();
     let closure = Closure::wrap(Box::new(move |e: web_sys::Event| {
         if let Some(target) = e.target() {
@@ -439,37 +680,33 @@ fn setup_app(
 
     body.append_child(&input)?;
 
-    // Add styles
     let style = document.create_element("style")?;
     style.set_text_content(Some(
-        "body { font-family: system-ui; padding: 20px; background: #1a1a1a; }
+        "body { font-family: monospace; padding: 20px; background: #0a0a0a; color: #0f0; }
          #pixel-canvas { 
              display: block; 
-             border: 2px solid #555; 
+             border: 2px solid #0f0; 
              margin-bottom: 20px;
              image-rendering: pixelated;
              image-rendering: crisp-edges;
-             width: 640px;
-             height: 480px;
          }
          #text-input { 
              padding: 10px; 
              font-size: 14px; 
              width: 620px; 
-             border: 2px solid #555;
+             border: 2px solid #0f0;
              border-radius: 4px;
-             background: #333;
-             color: #fff;
+             background: #001100;
+             color: #0f0;
+             font-family: monospace;
          }
-         #text-input:focus { outline: none; border-color: #4CAF50; }",
+         #text-input:focus { outline: none; border-color: #0ff; }",
     ));
 
     document.head().unwrap().append_child(&style)?;
 
-    // Start animation loop
-    let app = Rc::new(RefCell::new(App::new(ctx)));
+    let app = Rc::new(RefCell::new(App::new(ctx, storage.clone())));
 
-    // Setup keyboard events
     setup_keyboard_events(document, app.clone())?;
 
     start_animation_loop(window.clone(), app)?;
@@ -478,17 +715,16 @@ fn setup_app(
 }
 
 fn setup_keyboard_events(document: &Document, app: Rc<RefCell<App>>) -> Result<(), JsValue> {
-    // Keydown
     let app_clone = app.clone();
     let keydown = Closure::wrap(Box::new(move |e: KeyboardEvent| {
         let key = e.key();
-        app_clone.borrow_mut().keys_pressed.insert(key);
+        app_clone.borrow_mut().keys_pressed.insert(key.clone());
+        app_clone.borrow_mut().handle_keypress(&key);
     }) as Box<dyn FnMut(_)>);
 
     document.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref())?;
     keydown.forget();
 
-    // Keyup
     let app_clone = app.clone();
     let keyup = Closure::wrap(Box::new(move |e: KeyboardEvent| {
         let key = e.key();
@@ -509,7 +745,6 @@ fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Resul
     *g.borrow_mut() = Some(Closure::wrap(Box::new(move |now: f64| {
         app.borrow_mut().update(now).unwrap();
 
-        // Request next frame immediately - run as fast as possible
         window_clone
             .request_animation_frame(f.borrow().as_ref().unwrap().as_ref().unchecked_ref())
             .unwrap();
@@ -518,4 +753,103 @@ fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Resul
     window.request_animation_frame(g.borrow().as_ref().unwrap().as_ref().unchecked_ref())?;
 
     Ok(())
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = String::new();
+
+    for chunk in data.chunks(3) {
+        let b1 = chunk[0];
+        let b2 = chunk.get(1).copied().unwrap_or(0);
+        let b3 = chunk.get(2).copied().unwrap_or(0);
+
+        result.push(CHARS[(b1 >> 2) as usize] as char);
+        result.push(CHARS[(((b1 & 0x03) << 4) | (b2 >> 4)) as usize] as char);
+        result.push(if chunk.len() > 1 {
+            CHARS[(((b2 & 0x0F) << 2) | (b3 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        result.push(if chunk.len() > 2 {
+            CHARS[(b3 & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+
+    result
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut result = Vec::new();
+    let bytes: Vec<u8> = s
+        .bytes()
+        .filter(|&b| b != b'=' && b != b'\n' && b != b'\r' && b != b' ')
+        .collect();
+
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+
+        let b1 = decode_char(chunk[0])?;
+        let b2 = decode_char(chunk[1])?;
+        let b3 = chunk.get(2).and_then(|&c| decode_char(c));
+        let b4 = chunk.get(3).and_then(|&c| decode_char(c));
+
+        result.push((b1 << 2) | (b2 >> 4));
+        if let Some(b3) = b3 {
+            result.push((b2 << 4) | (b3 >> 2));
+            if let Some(b4) = b4 {
+                result.push((b3 << 6) | b4);
+            }
+        }
+    }
+
+    Some(result)
+}
+
+fn decode_char(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn parse_cpu_state(s: &str) -> Result<(u32, [u32; 32]), ()> {
+    let s = s.trim();
+    if !s.starts_with('{') || !s.ends_with('}') {
+        return Err(());
+    }
+
+    let mut pc = 0u32;
+    let mut regs = [0u32; 32];
+
+    if let Some(pc_start) = s.find(r#""pc":"#) {
+        let pc_str = &s[pc_start + 5..];
+        if let Some(pc_end) = pc_str.find(',') {
+            if let Ok(p) = pc_str[..pc_end].parse::<u32>() {
+                pc = p;
+            }
+        }
+    }
+
+    if let Some(regs_start) = s.find(r#""regs":["#) {
+        let regs_str = &s[regs_start + 8..];
+        if let Some(regs_end) = regs_str.find(']') {
+            let reg_values: Vec<&str> = regs_str[..regs_end].split(',').collect();
+            for (i, val) in reg_values.iter().enumerate().take(32) {
+                if let Ok(r) = val.trim().parse::<u32>() {
+                    regs[i] = r;
+                }
+            }
+        }
+    }
+
+    Ok((pc, regs))
 }
