@@ -502,18 +502,18 @@ fn setup_keyboard_events(document: &Document, app: Rc<RefCell<App>>) -> Result<(
 }
 
 fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Result<(), JsValue> {
-    let f = Rc::new(RefCell::new(None::<Closure<dyn FnMut()>>));
+    let f = Rc::new(RefCell::new(None::<Closure<dyn FnMut(f64)>>));
     let g = f.clone();
 
     let window_clone = window.clone();
-    *g.borrow_mut() = Some(Closure::wrap(Box::new(move || {
-        app.borrow_mut().render().unwrap();
+    *g.borrow_mut() = Some(Closure::wrap(Box::new(move |now: f64| {
+        app.borrow_mut().update(now).unwrap();
 
-        // Request next frame
+        // Request next frame immediately - run as fast as possible
         window_clone
             .request_animation_frame(f.borrow().as_ref().unwrap().as_ref().unchecked_ref())
             .unwrap();
-    }) as Box<dyn FnMut()>));
+    }) as Box<dyn FnMut(f64)>));
 
     window.request_animation_frame(g.borrow().as_ref().unwrap().as_ref().unchecked_ref())?;
 
