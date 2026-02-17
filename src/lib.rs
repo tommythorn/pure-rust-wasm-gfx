@@ -1,16 +1,20 @@
 // Cargo.toml dependencies:
 // [dependencies]
 // wasm-bindgen = "0.2"
-// web-sys = { version = "0.3", features = ["Document", "Element", "HtmlInputElement", "HtmlHeadElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "Window", "Storage", "Event", "EventTarget", "KeyboardEvent", "MouseEvent", "console"] }
+// web-sys = { version = "0.3", features = ["Document", "Element", "HtmlInputElement", "HtmlHeadElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "Window", "Storage", "Event", "EventTarget", "KeyboardEvent", "MouseEvent", "console", "HtmlButtonElement", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url", "File", "FileList", "FileReader", "ProgressEvent"] }
+// js-sys = "0.3"
 // console_error_panic_hook = "0.1"
 
+use js_sys;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
+use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    CanvasRenderingContext2d, Document, HtmlCanvasElement, HtmlInputElement, ImageData,
-    KeyboardEvent, MouseEvent, Storage,
+    Blob, BlobPropertyBag, CanvasRenderingContext2d, Document, File, FileReader, HtmlAnchorElement,
+    HtmlButtonElement, HtmlCanvasElement, HtmlInputElement, ImageData, KeyboardEvent, MouseEvent,
+    ProgressEvent, Storage, Url,
 };
 
 const STORAGE_KEY: &str = "persistent_text";
@@ -119,35 +123,32 @@ impl RiscVCpu {
             0x0004B237, // lui x4, 0x4B
             // MAIN_LOOP (PC = 0x28 = 40):
             // Poll UART RX - offset 4
-            0x00412503, // lw x10, 4(x2)  # Read UART_RXDATA
-            // Check if data available (bit 31 = 0 means data ready)
-            // If bit 31 is 1, loop back
-            0x0005DC63, // bgez x11, NO_DATA  # if x11 >= 0, skip (we'll set x11 next)
-            // Actually check bit 31
-            0x01F55593, // srli x11, x10, 31  # x11 = bit 31
-            0xFE0596E3, // bne x11, x0, MAIN_LOOP  # if empty, loop back (-20 bytes)
+            0x00412503, // lw x10, 4(x2)  # Read UART_RXDATA (address: 0x28)
+            // Check bit 31 (empty flag)
+            0x01F55593, // srli x11, x10, 31  # x11 = bit 31 (0x2C)
+            0xFE0598E3, // bne x11, x0, MAIN_LOOP  # if empty (bit31=1), loop back (0x30)
             // Extract character (bits 7:0)
-            0x0FF57513, // andi x10, x10, 0xFF
+            0x0FF57513, // andi x10, x10, 0xFF (0x34)
             // Skip if null
-            0xFC050EE3, // beq x10, x0, MAIN_LOOP  # if null, loop back (-36 bytes)
+            0xFE050AE3, // beq x10, x0, MAIN_LOOP  # if null, loop back (0x38)
             // Calculate framebuffer address: fb_base + position
-            0x003086B3, // add x13, x1, x3
+            0x003086B3, // add x13, x1, x3 (0x3C)
             // Store character as pixel color
-            0x00A68023, // sb x10, 0(x13)
+            0x00A68023, // sb x10, 0(x13) (0x40)
             // Increment position
-            0x00118193, // addi x3, x3, 1
+            0x00118193, // addi x3, x3, 1 (0x44)
             // Wrap if at end
-            0x00419463, // bne x3, x4, SKIP_WRAP  # (+8 bytes)
-            0x00000193, // addi x3, x0, 0  # Reset to 0
-            // SKIP_WRAP:
+            0x00419463, // bne x3, x4, SKIP_WRAP  # (+8 bytes) (0x48)
+            0x00000193, // addi x3, x0, 0  # Reset to 0 (0x4C)
+            // SKIP_WRAP: (0x50)
 
             // Echo character back to UART TX - offset 0
-            0x00A12023, // sw x10, 0(x2)  # Write UART_TXDATA
+            0x00A12023, // sw x10, 0(x2)  # Write UART_TXDATA (0x50)
             // Add newline after each char
-            0x00A00513, // addi x10, x0, 10  # '\n'
-            0x00A12023, // sw x10, 0(x2)
+            0x00A00513, // addi x10, x0, 10  # '\n' (0x54)
+            0x00A12023, // sw x10, 0(x2) (0x58)
             // goto MAIN_LOOP
-            0xFC1FF06F, // jal x0, MAIN_LOOP  # (-64 bytes)
+            0xFD1FF06F, // jal x0, -48  # back to 0x28 (0x5C)
         ]);
 
         cpu
@@ -620,6 +621,77 @@ impl App {
             .set_item(STORAGE_KEY_FB, &base64_encode(&self.framebuffer));
         Ok(())
     }
+
+    fn export_state(&self) -> Vec<u8> {
+        // Create binary snapshot: [PC(4)][Regs(128)][RAM(1MB)][FB(307200)]
+        let mut data = Vec::new();
+
+        // PC (4 bytes)
+        data.extend_from_slice(&self.cpu.pc.to_le_bytes());
+
+        // Registers (32 * 4 = 128 bytes)
+        for reg in &self.cpu.regs {
+            data.extend_from_slice(&reg.to_le_bytes());
+        }
+
+        // RAM (1MB)
+        data.extend_from_slice(&self.cpu.ram);
+
+        // Framebuffer (307200 bytes)
+        data.extend_from_slice(&self.framebuffer);
+
+        data
+    }
+
+    fn import_state(&mut self, data: &[u8]) -> Result<(), String> {
+        let expected_size = 4 + 128 + RAM_SIZE + FB_SIZE;
+        if data.len() != expected_size {
+            return Err(format!(
+                "Invalid state file size: {} (expected {})",
+                data.len(),
+                expected_size
+            ));
+        }
+
+        let mut offset = 0;
+
+        // Read PC
+        self.cpu.pc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        offset += 4;
+
+        // Read registers
+        for i in 0..32 {
+            self.cpu.regs[i] = u32::from_le_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
+            offset += 4;
+        }
+
+        // Read RAM
+        self.cpu
+            .ram
+            .copy_from_slice(&data[offset..offset + RAM_SIZE]);
+        offset += RAM_SIZE;
+
+        // Read framebuffer
+        self.framebuffer
+            .copy_from_slice(&data[offset..offset + FB_SIZE]);
+
+        Ok(())
+    }
+
+    fn reset_state(&mut self) {
+        self.cpu = RiscVCpu::new();
+        self.framebuffer = vec![0; FB_SIZE];
+        self.uart = Uart::new();
+        // Clear localStorage too
+        let _ = self.storage.remove_item(STORAGE_KEY_CPU);
+        let _ = self.storage.remove_item("cpu_ram");
+        let _ = self.storage.remove_item(STORAGE_KEY_FB);
+    }
 }
 
 #[wasm_bindgen(start)]
@@ -641,6 +713,43 @@ fn setup_app(
     window: &web_sys::Window,
 ) -> Result<(), JsValue> {
     let body = document.body().expect("no body");
+
+    // Controls container
+    let controls = document.create_element("div")?;
+    controls.set_id("controls");
+
+    // Download button
+    let download_btn = document
+        .create_element("button")?
+        .dyn_into::<HtmlButtonElement>()?;
+    download_btn.set_text_content(Some("💾 Download State"));
+    download_btn.set_id("download-btn");
+
+    // Upload button (actually a file input)
+    let upload_input = document
+        .create_element("input")?
+        .dyn_into::<HtmlInputElement>()?;
+    upload_input.set_type("file");
+    upload_input.set_id("upload-input");
+    upload_input.set_accept(".riscv");
+
+    let upload_label = document.create_element("label")?;
+    upload_label.set_attribute("for", "upload-input")?;
+    upload_label.set_text_content(Some("📂 Load State"));
+    upload_label.set_class_name("button");
+
+    // Reset button
+    let reset_btn = document
+        .create_element("button")?
+        .dyn_into::<HtmlButtonElement>()?;
+    reset_btn.set_text_content(Some("🔄 Reset"));
+    reset_btn.set_id("reset-btn");
+
+    controls.append_child(&download_btn)?;
+    controls.append_child(&upload_label)?;
+    controls.append_child(&upload_input)?;
+    controls.append_child(&reset_btn)?;
+    body.append_child(&controls)?;
 
     let canvas = document
         .create_element("canvas")?
@@ -686,6 +795,19 @@ fn setup_app(
     let style = document.create_element("style")?;
     style.set_text_content(Some(
         "body { font-family: monospace; padding: 20px; background: #0a0a0a; color: #0f0; }
+         #controls { margin-bottom: 20px; display: flex; gap: 10px; }
+         button, .button { 
+             padding: 10px 20px; 
+             font-size: 14px; 
+             border: 2px solid #0f0;
+             border-radius: 4px;
+             background: #001100;
+             color: #0f0;
+             cursor: pointer;
+             font-family: monospace;
+         }
+         button:hover, .button:hover { background: #002200; border-color: #0ff; }
+         #upload-input { display: none; }
          #pixel-canvas { 
              display: block; 
              border: 2px solid #0f0; 
@@ -709,6 +831,111 @@ fn setup_app(
     document.head().unwrap().append_child(&style)?;
 
     let app = Rc::new(RefCell::new(App::new(ctx, storage.clone())));
+
+    // Download button handler
+    {
+        let app_clone = app.clone();
+        let document_clone = document.clone();
+        let download_closure = Closure::wrap(Box::new(move || {
+            let data = app_clone.borrow().export_state();
+            let array = js_sys::Uint8Array::from(&data[..]);
+            let blob_parts = js_sys::Array::new();
+            blob_parts.push(&array);
+
+            let mut props = BlobPropertyBag::new();
+            props.type_("application/octet-stream");
+
+            if let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&blob_parts, &props) {
+                if let Ok(url) = Url::create_object_url_with_blob(&blob) {
+                    let a = document_clone
+                        .create_element("a")
+                        .unwrap()
+                        .dyn_into::<HtmlAnchorElement>()
+                        .unwrap();
+                    a.set_href(&url);
+                    a.set_download("riscv_state.riscv");
+                    a.click();
+                    Url::revoke_object_url(&url).unwrap();
+                }
+            }
+        }) as Box<dyn FnMut()>);
+
+        download_btn
+            .add_event_listener_with_callback("click", download_closure.as_ref().unchecked_ref())?;
+        download_closure.forget();
+    }
+
+    // Upload handler
+    {
+        let app_clone = app.clone();
+        let upload_closure = Closure::wrap(Box::new(move |e: web_sys::Event| {
+            if let Some(target) = e.target() {
+                if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
+                    if let Some(files) = input.files() {
+                        if let Some(file) = files.get(0) {
+                            let reader = FileReader::new().unwrap();
+                            let app_clone2 = app_clone.clone();
+
+                            let onload = Closure::wrap(Box::new(move |e: ProgressEvent| {
+                                if let Some(target) = e.target() {
+                                    if let Ok(reader) = target.dyn_into::<FileReader>() {
+                                        if let Ok(result) = reader.result() {
+                                            if let Ok(array_buffer) =
+                                                result.dyn_into::<js_sys::ArrayBuffer>()
+                                            {
+                                                let array = js_sys::Uint8Array::new(&array_buffer);
+                                                let data = array.to_vec();
+
+                                                if let Err(e) =
+                                                    app_clone2.borrow_mut().import_state(&data)
+                                                {
+                                                    web_sys::console::error_1(
+                                                        &format!("Import failed: {}", e).into(),
+                                                    );
+                                                } else {
+                                                    web_sys::console::log_1(
+                                                        &"State loaded successfully!".into(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                                as Box<dyn FnMut(_)>);
+
+                            reader.set_onload(Some(onload.as_ref().unchecked_ref()));
+                            onload.forget();
+                            reader.read_as_array_buffer(&file).unwrap();
+                        }
+                    }
+                }
+            }
+        }) as Box<dyn FnMut(_)>);
+
+        upload_input
+            .add_event_listener_with_callback("change", upload_closure.as_ref().unchecked_ref())?;
+        upload_closure.forget();
+    }
+
+    // Reset button handler
+    {
+        let app_clone = app.clone();
+        let reset_closure = Closure::wrap(Box::new(move || {
+            if web_sys::window()
+                .unwrap()
+                .confirm_with_message("Reset all state? This cannot be undone.")
+                .unwrap()
+            {
+                app_clone.borrow_mut().reset_state();
+                web_sys::console::log_1(&"State reset!".into());
+            }
+        }) as Box<dyn FnMut()>);
+
+        reset_btn
+            .add_event_listener_with_callback("click", reset_closure.as_ref().unchecked_ref())?;
+        reset_closure.forget();
+    }
 
     setup_keyboard_events(document, app.clone())?;
 
