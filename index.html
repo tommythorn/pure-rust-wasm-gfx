@@ -3,16 +3,12 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Pure Rust WASM App with graphics</title>
+    <title>RV32IM with Framebuffer</title>
 </head>
 <body>
-    <div id="app">Loading Rust WASM app...</div>
     <script type="module">
         import init from './pkg/pure_rust_wasm_gfx.js';
-        async function run() {
-            await init();
-        }
-        run();
+        async function r() {await init();} r();
     </script>
 </body>
 </html>
