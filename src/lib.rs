@@ -628,14 +628,13 @@ fn setup_app(
     controls.append_child(&reset_btn)?;
     body.append_child(&controls)?;
 
-    // Canvas — focusable so it receives keyboard events directly
+    // Canvas
     let canvas = document
         .create_element("canvas")?
         .dyn_into::<HtmlCanvasElement>()?;
     canvas.set_width(WIDTH);
     canvas.set_height(HEIGHT);
     canvas.set_id("pixel-canvas");
-    canvas.set_attribute("tabindex", "0")?;
     let ctx = canvas
         .get_context("2d")?
         .unwrap()
@@ -643,19 +642,49 @@ fn setup_app(
     ctx.set_image_smoothing_enabled(false);
     body.append_child(&canvas)?;
 
-    // Click-to-focus
+    // Hidden input — receives all keyboard events including the iOS virtual keyboard.
+    // Must be in the DOM and not display:none / visibility:hidden to be focusable on iOS.
+    let hidden_input = document
+        .create_element("input")?
+        .dyn_into::<HtmlInputElement>()?;
+    hidden_input.set_id("hidden-input");
+    hidden_input.set_type("text");
+    hidden_input.set_attribute("autocomplete", "off")?;
+    hidden_input.set_attribute("autocorrect", "off")?;
+    hidden_input.set_attribute("autocapitalize", "off")?;
+    hidden_input.set_attribute("spellcheck", "false")?;
+    body.append_child(&hidden_input)?;
+
+    // Canvas click → focus the hidden input (triggers iOS keyboard)
     {
-        let canvas_c = canvas.clone();
+        let hi = hidden_input.clone();
         let cb = Closure::wrap(Box::new(move || {
-            let _ = canvas_c.focus();
+            let _ = hi.focus();
         }) as Box<dyn FnMut()>);
         canvas.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
         cb.forget();
     }
 
+    // Mirror hidden-input focus state onto canvas as a CSS class
+    {
+        let canvas_el = canvas.clone().unchecked_into::<web_sys::Element>();
+        let canvas_el2 = canvas_el.clone();
+        let on_focus = Closure::wrap(Box::new(move || {
+            let _ = canvas_el.set_attribute("class", "active");
+        }) as Box<dyn FnMut()>);
+        hidden_input.add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref())?;
+        on_focus.forget();
+
+        let on_blur = Closure::wrap(Box::new(move || {
+            let _ = canvas_el2.remove_attribute("class");
+        }) as Box<dyn FnMut()>);
+        hidden_input.add_event_listener_with_callback("blur", on_blur.as_ref().unchecked_ref())?;
+        on_blur.forget();
+    }
+
     let hint = document.create_element("div")?;
     hint.set_id("hint");
-    hint.set_text_content(Some("Click canvas to focus, then type to send to UART"));
+    hint.set_text_content(Some("Tap/click canvas to open keyboard, then type to send to UART"));
     body.append_child(&hint)?;
 
     // Styles
@@ -676,7 +705,12 @@ fn setup_app(
             image-rendering: pixelated; image-rendering: crisp-edges;
             outline: none; cursor: crosshair;
         }
-        #pixel-canvas:focus { border-color: #0ff; }
+        #pixel-canvas.active { border-color: #0ff; }
+        #hidden-input {
+            position: fixed; top: 0; left: 0; width: 1px; height: 1px;
+            opacity: 0; pointer-events: none; border: none; outline: none;
+            font-size: 16px;
+        }
         #hint { font-size: 11px; color: #070; margin-bottom: 8px; }
     ",
     ));
@@ -761,27 +795,56 @@ fn setup_app(
         cb.forget();
     }
 
-    setup_keyboard_events(&canvas, app.clone())?;
+    setup_keyboard_events(&hidden_input, app.clone())?;
     start_animation_loop(window.clone(), app)
 }
 
-fn setup_keyboard_events(canvas: &HtmlCanvasElement, app: Rc<RefCell<App>>) -> Result<(), JsValue> {
+fn setup_keyboard_events(
+    hidden_input: &HtmlInputElement,
+    app: Rc<RefCell<App>>,
+) -> Result<(), JsValue> {
+    // keydown — special keys only. Single printable characters are intentionally
+    // skipped here; the `input` event below handles them so we don't double-fire.
     let app_c = app.clone();
     let kd = Closure::wrap(Box::new(move |e: KeyboardEvent| {
-        e.prevent_default();
         let k = e.key();
         app_c.borrow_mut().keys_pressed.insert(k.clone());
-        app_c.borrow_mut().handle_keypress(&k);
+        match k.as_str() {
+            "Enter" | "Backspace" | "Tab" | "Escape" => {
+                e.prevent_default();
+                app_c.borrow_mut().handle_keypress(&k);
+            }
+            _ => {}
+        }
     }) as Box<dyn FnMut(_)>);
-    canvas.add_event_listener_with_callback("keydown", kd.as_ref().unchecked_ref())?;
+    hidden_input.add_event_listener_with_callback("keydown", kd.as_ref().unchecked_ref())?;
     kd.forget();
 
     let app_c = app.clone();
     let ku = Closure::wrap(Box::new(move |e: KeyboardEvent| {
         app_c.borrow_mut().keys_pressed.remove(&e.key());
     }) as Box<dyn FnMut(_)>);
-    canvas.add_event_listener_with_callback("keyup", ku.as_ref().unchecked_ref())?;
+    hidden_input.add_event_listener_with_callback("keyup", ku.as_ref().unchecked_ref())?;
     ku.forget();
+
+    // input event — fires for every character on both desktop and the iOS virtual
+    // keyboard. Read whatever landed in the field, push it to the UART, then clear
+    // so the field stays empty for the next keystroke.
+    let app_c = app.clone();
+    let hi = hidden_input.clone();
+    let on_input = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+        let val = hi.value();
+        if !val.is_empty() {
+            let mut a = app_c.borrow_mut();
+            for c in val.chars() {
+                a.uart.push_char(c);
+            }
+        }
+        hi.set_value("");
+    }) as Box<dyn FnMut(_)>);
+    hidden_input.add_event_listener_with_callback("input", on_input.as_ref().unchecked_ref())?;
+    on_input.forget();
+
     Ok(())
 }
 
