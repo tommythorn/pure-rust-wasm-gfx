@@ -704,6 +704,8 @@ fn setup_app(
             display: block; border: 2px solid #0f0; margin-bottom: 4px;
             image-rendering: pixelated; image-rendering: crisp-edges;
             outline: none; cursor: crosshair;
+            width: min(640px, 100vw);
+            height: calc(min(640px, 100vw) * 0.75);
         }
         #pixel-canvas.active { border-color: #0ff; }
         #hidden-input {
@@ -712,6 +714,14 @@ fn setup_app(
             font-size: 16px;
         }
         #hint { font-size: 11px; color: #070; margin-bottom: 8px; }
+        @media (max-width: 700px) {
+            html, body { margin: 0; padding: 0; overflow-x: hidden; }
+            #controls { margin: 0; padding: 4px 6px; gap: 6px; flex-wrap: wrap; }
+            button, .button { padding: 5px 10px; font-size: 11px; border-width: 1px; }
+            #hint { padding: 0 6px; margin: 2px 0 4px; }
+            #pixel-canvas { border: none; margin: 0; }
+            #pixel-canvas.active { outline: 2px solid #0ff; }
+        }
     ",
     ));
     document.head().unwrap().append_child(&style)?;
