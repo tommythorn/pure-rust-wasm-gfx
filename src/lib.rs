@@ -1,6 +1,7 @@
 // Cargo.toml:
 // [dependencies]
 // wasm-bindgen = "0.2"
+// wasm-bindgen-futures = "0.4"
 // js-sys = "0.3"
 // console_error_panic_hook = "0.1"
 // [dependencies.web-sys]
@@ -8,27 +9,27 @@
 // features = [
 //   "Document", "Element", "HtmlInputElement", "HtmlHeadElement",
 //   "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData",
-//   "Window", "Storage", "Event", "EventTarget",
+//   "Window", "Navigator", "StorageManager", "Event", "EventTarget",
 //   "KeyboardEvent", "MouseEvent", "console",
 //   "HtmlButtonElement", "HtmlAnchorElement",
 //   "Blob", "BlobPropertyBag", "Url",
 //   "File", "FileList", "FileReader", "ProgressEvent",
 // ]
 
-use js_sys;
+use js_sys::{self, Reflect};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     Blob, BlobPropertyBag, CanvasRenderingContext2d, Document, FileReader, HtmlAnchorElement,
     HtmlButtonElement, HtmlCanvasElement, HtmlInputElement, ImageData, KeyboardEvent,
-    ProgressEvent, Storage, Url,
+    ProgressEvent, Url,
 };
 
-const STORAGE_KEY_CPU: &str = "cpu_state";
-const STORAGE_KEY_FB: &str = "framebuffer";
+const OPFS_FILENAME: &str = "state.riscv";
 
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
@@ -111,51 +112,6 @@ impl RiscVCpu {
             pc: RAM_BASE,
             ram: vec![0u8; RAM_SIZE],
         }
-    }
-
-    // State format: [pc(4)][x1..x31(124)] = 128 bytes, x0 omitted
-    fn save_state(&self, storage: &Storage) -> Result<(), JsValue> {
-        let mut hdr = [0u32; 32];
-        hdr[0] = self.pc;
-        hdr[1..].copy_from_slice(&self.regs[1..32]);
-        let bytes: Vec<u8> = hdr.iter().flat_map(|w| w.to_le_bytes()).collect();
-        storage.set_item(STORAGE_KEY_CPU, &base64_encode(&bytes))?;
-        storage.set_item("cpu_ram", &base64_encode(&self.ram))?;
-        Ok(())
-    }
-
-    fn load_state(&mut self, storage: &Storage) -> bool {
-        let hdr_b64 = match storage.get_item(STORAGE_KEY_CPU).ok().flatten() {
-            Some(s) => s,
-            None => return false,
-        };
-        let hdr_bytes = match base64_decode(&hdr_b64) {
-            Some(b) => b,
-            None => return false,
-        };
-        if hdr_bytes.len() != 128 {
-            return false;
-        }
-        let mut words = [0u32; 32];
-        for i in 0..32 {
-            words[i] = u32::from_le_bytes(hdr_bytes[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        self.pc = words[0];
-        self.regs[0] = 0;
-        self.regs[1..32].copy_from_slice(&words[1..32]);
-        let ram_b64 = match storage.get_item("cpu_ram").ok().flatten() {
-            Some(s) => s,
-            None => return false,
-        };
-        let ram = match base64_decode(&ram_b64) {
-            Some(b) => b,
-            None => return false,
-        };
-        if ram.len() != RAM_SIZE {
-            return false;
-        }
-        self.ram = ram;
-        true
     }
 
     #[inline]
@@ -456,20 +412,24 @@ struct App {
     keys_pressed: HashSet<String>,
     last_render: f64,
     last_save: f64,
-    storage: Storage,
 }
 
 impl App {
-    fn new(ctx: CanvasRenderingContext2d, storage: Storage) -> Self {
+    fn new(ctx: CanvasRenderingContext2d, initial_state: Option<Vec<u8>>) -> Self {
         let mut cpu = RiscVCpu::new();
         let mut framebuffer = vec![0u8; FB_SIZE];
-        if cpu.load_state(&storage) {
-            if let Ok(Some(s)) = storage.get_item(STORAGE_KEY_FB) {
-                if let Some(fb) = base64_decode(&s) {
-                    if fb.len() == FB_SIZE {
-                        framebuffer = fb;
-                    }
+        if let Some(data) = initial_state {
+            // Reuse import_state logic inline; can't call self.import_state yet
+            let expected = 128 + RAM_SIZE + FB_SIZE;
+            if data.len() == expected {
+                cpu.pc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                cpu.regs[0] = 0;
+                for i in 1..32usize {
+                    let o = i * 4;
+                    cpu.regs[i] = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
                 }
+                cpu.ram.copy_from_slice(&data[128..128 + RAM_SIZE]);
+                framebuffer.copy_from_slice(&data[128 + RAM_SIZE..]);
             }
         }
         Self {
@@ -481,7 +441,6 @@ impl App {
             keys_pressed: HashSet::new(),
             last_render: 0.0,
             last_save: 0.0,
-            storage,
         }
     }
 
@@ -528,10 +487,10 @@ impl App {
         }
 
         if now - self.last_save >= SAVE_INTVL {
-            let _ = self.cpu.save_state(&self.storage);
-            let _ = self
-                .storage
-                .set_item(STORAGE_KEY_FB, &base64_encode(&self.framebuffer));
+            let data = self.export_state();
+            spawn_local(async move {
+                let _ = opfs_write(&data).await;
+            });
             self.last_save = now;
         }
         Ok(())
@@ -563,6 +522,10 @@ impl App {
         self.cpu.ram.copy_from_slice(&data[128..ram_end]);
         self.framebuffer
             .copy_from_slice(&data[ram_end..ram_end + FB_SIZE]);
+        let saved = self.export_state();
+        spawn_local(async move {
+            let _ = opfs_write(&saved).await;
+        });
         Ok(())
     }
 
@@ -570,29 +533,30 @@ impl App {
         self.cpu = RiscVCpu::new();
         self.framebuffer = vec![0u8; FB_SIZE];
         self.uart = Uart::new();
-        let _ = self.storage.remove_item(STORAGE_KEY_CPU);
-        let _ = self.storage.remove_item("cpu_ram");
-        let _ = self.storage.remove_item(STORAGE_KEY_FB);
+        let data = self.export_state();
+        spawn_local(async move {
+            let _ = opfs_write(&data).await;
+        });
     }
 }
 
 // ── entry point ───────────────────────────────────────────────────────────────
 
 #[wasm_bindgen(start)]
-pub fn main() -> Result<(), JsValue> {
+pub async fn main() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     let window = web_sys::window().unwrap();
     let document = window.document().unwrap();
-    let storage = window.local_storage()?.unwrap();
-    setup_app(&document, &storage, &window)
+    let initial_state = opfs_read().await.ok().flatten();
+    setup_app(&document, &window, initial_state)
 }
 
 // ── DOM ───────────────────────────────────────────────────────────────────────
 
 fn setup_app(
     document: &Document,
-    storage: &Storage,
     window: &web_sys::Window,
+    initial_state: Option<Vec<u8>>,
 ) -> Result<(), JsValue> {
     let body = document.body().unwrap();
 
@@ -704,8 +668,6 @@ fn setup_app(
             display: block; border: 2px solid #0f0; margin-bottom: 4px;
             image-rendering: pixelated; image-rendering: crisp-edges;
             outline: none; cursor: crosshair;
-            width: min(640px, 100vw);
-            height: calc(min(640px, 100vw) * 0.75);
         }
         #pixel-canvas.active { border-color: #0ff; }
         #hidden-input {
@@ -714,19 +676,19 @@ fn setup_app(
             font-size: 16px;
         }
         #hint { font-size: 11px; color: #070; margin-bottom: 8px; }
-        @media (max-width: 700px) {
+        @media (max-width: 639px) {
             html, body { margin: 0; padding: 0; overflow-x: hidden; }
             #controls { margin: 0; padding: 4px 6px; gap: 6px; flex-wrap: wrap; }
             button, .button { padding: 5px 10px; font-size: 11px; border-width: 1px; }
             #hint { padding: 0 6px; margin: 2px 0 4px; }
-            #pixel-canvas { border: none; margin: 0; }
+            #pixel-canvas { border: none; margin: 0; width: 100vw; height: calc(100vw * 3 / 4); }
             #pixel-canvas.active { outline: 2px solid #0ff; }
         }
     ",
     ));
     document.head().unwrap().append_child(&style)?;
 
-    let app = Rc::new(RefCell::new(App::new(ctx, storage.clone())));
+    let app = Rc::new(RefCell::new(App::new(ctx, initial_state)));
 
     // Download
     {
@@ -871,64 +833,73 @@ fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Resul
     Ok(())
 }
 
-// ── base64 ────────────────────────────────────────────────────────────────────
+// ── OPFS ─────────────────────────────────────────────────────────────────────
 
-fn base64_encode(data: &[u8]) -> String {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity((data.len() + 2) / 3 * 4);
-    for c in data.chunks(3) {
-        let (b0, b1, b2) = (
-            c[0],
-            c.get(1).copied().unwrap_or(0),
-            c.get(2).copied().unwrap_or(0),
-        );
-        s.push(T[(b0 >> 2) as usize] as char);
-        s.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
-        s.push(if c.len() > 1 {
-            T[(((b1 & 0xF) << 2) | (b2 >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        s.push(if c.len() > 2 {
-            T[(b2 & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    s
+async fn opfs_dir() -> Result<JsValue, JsValue> {
+    let storage = web_sys::window().unwrap().navigator().storage();
+    JsFuture::from(storage.get_directory()).await
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = s
-        .bytes()
-        .filter(|&b| b != b'=' && b != b'\n' && b != b'\r')
-        .collect();
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for c in bytes.chunks(4) {
-        if c.len() < 2 {
-            break;
-        }
-        let (v0, v1) = (b64v(c[0])?, b64v(c[1])?);
-        out.push((v0 << 2) | (v1 >> 4));
-        if c.len() > 2 {
-            let v2 = b64v(c[2])?;
-            out.push((v1 << 4) | (v2 >> 2));
-            if c.len() > 3 {
-                let v3 = b64v(c[3])?;
-                out.push((v2 << 6) | v3);
-            }
-        }
-    }
-    Some(out)
+pub async fn opfs_write(data: &[u8]) -> Result<(), JsValue> {
+    let dir = opfs_dir().await?;
+
+    let opts = js_sys::Object::new();
+    Reflect::set(&opts, &"create".into(), &JsValue::TRUE)?;
+    let get_fh = Reflect::get(&dir, &"getFileHandle".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let fh = JsFuture::from(
+        get_fh.call2(&dir, &OPFS_FILENAME.into(), &opts)?
+            .dyn_into::<js_sys::Promise>()?,
+    ).await?;
+
+    let create_writable = Reflect::get(&fh, &"createWritable".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let writable = JsFuture::from(
+        create_writable.call0(&fh)?.dyn_into::<js_sys::Promise>()?,
+    ).await?;
+
+    let arr = js_sys::Uint8Array::from(data);
+    let write_fn = Reflect::get(&writable, &"write".into())?
+        .dyn_into::<js_sys::Function>()?;
+    JsFuture::from(
+        write_fn.call1(&writable, &arr)?.dyn_into::<js_sys::Promise>()?,
+    ).await?;
+
+    let close_fn = Reflect::get(&writable, &"close".into())?
+        .dyn_into::<js_sys::Function>()?;
+    JsFuture::from(
+        close_fn.call0(&writable)?.dyn_into::<js_sys::Promise>()?,
+    ).await?;
+
+    Ok(())
 }
 
-fn b64v(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
+async fn opfs_read() -> Result<Option<Vec<u8>>, JsValue> {
+    let dir = opfs_dir().await?;
+
+    let get_fh = Reflect::get(&dir, &"getFileHandle".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let fh = match JsFuture::from(
+        get_fh.call1(&dir, &OPFS_FILENAME.into())?
+            .dyn_into::<js_sys::Promise>()?,
+    ).await {
+        Ok(v) => v,
+        Err(_) => return Ok(None), // file doesn't exist yet
+    };
+
+    let get_file = Reflect::get(&fh, &"getFile".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let file = JsFuture::from(
+        get_file.call0(&fh)?.dyn_into::<js_sys::Promise>()?,
+    ).await?;
+
+    let ab_fn = Reflect::get(&file, &"arrayBuffer".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let ab = JsFuture::from(
+        ab_fn.call0(&file)?.dyn_into::<js_sys::Promise>()?,
+    ).await?;
+
+    Ok(Some(js_sys::Uint8Array::new(&ab.dyn_into::<js_sys::ArrayBuffer>()?.into()).to_vec()))
 }
+
+
