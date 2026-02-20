@@ -483,17 +483,31 @@ fn sign_ext(v: u32, bits: u32) -> u32 {
 // ── State file format ─────────────────────────────────────────────────────────
 //
 // Pure TLV — every field is a chunk:
-//   [0..4)  tag     4 ASCII bytes
-//   [4..8)  length  u32 le
-//   [8..)   payload (length bytes)
+//   [tag(4)][length(4)][payload(length bytes)]
 //
-// The first chunk MUST be "MAGC" with payload "RV32SAVE" + version(u32 le).
-// Remaining chunks (CPU, VID, RAM, ...) may appear in any order.
-// Unknown chunks are skipped, so the format is forward/backward compatible.
-// Bump STATE_VERSION when a chunk's payload layout changes incompatibly.
+// The first chunk MUST be "MAGC": payload = "RV32SAVE" + version(u32 le).
+// Unknown chunks are skipped — the format is forward/backward compatible.
+// Bump STATE_VERSION only when a chunk payload layout changes incompatibly.
+//
+// Non-addressable chunks (MAGC, CPU ): payload is device-specific.
+//
+// Addressable chunks (RAM , VID , ...): payload carries a 12-byte subheader
+// followed by init_data:
+//
+//   [base_addr(4)]   where in the address space this device lives
+//   [device_size(4)] full extent of the device; may exceed len(init_data),
+//                    bytes beyond init_data are implicitly zero
+//   [flags(4)]       reserved, must be 0; allows per-instance config later
+//   [init_data...]   chunk_length − 12 bytes of initialisation data
+//
+// Multiple instances of an addressable chunk type (e.g. two RAM  segments)
+// are distinguished solely by base_addr.
 
 const STATE_MAGIC:   &[u8; 8] = b"RV32SAVE";
-const STATE_VERSION: u32       = 1;
+const STATE_VERSION: u32       = 2;
+
+// Subheader size for addressable chunks.
+const ADDR_HDR: usize = 12;
 
 fn chunk_write(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(tag);
@@ -501,21 +515,40 @@ fn chunk_write(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
+/// Write an addressable chunk: subheader + init_data.
+fn chunk_write_addr(out: &mut Vec<u8>, tag: &[u8; 4],
+                    base_addr: u32, device_size: u32, flags: u32,
+                    init_data: &[u8]) {
+    let total = ADDR_HDR + init_data.len();
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&base_addr.to_le_bytes());
+    out.extend_from_slice(&device_size.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(init_data);
+}
+
+/// Parse the 12-byte subheader from an addressable chunk payload.
+/// Returns (base_addr, device_size, flags, init_data) or None if too short.
+fn parse_addr_hdr(payload: &[u8]) -> Option<(u32, u32, u32, &[u8])> {
+    if payload.len() < ADDR_HDR { return None; }
+    let base  = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let dsize = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    let flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+    Some((base, dsize, flags, &payload[ADDR_HDR..]))
+}
+
 /// Validates the leading MAGC chunk and returns an iterator over the rest.
-/// Returns None if the file is empty, the first chunk isn't MAGC, the magic
-/// bytes don't match, or the version is wrong.
 fn chunks(data: &[u8]) -> Option<ChunkIter<'_>> {
     let mut iter = ChunkIter { data };
     match iter.next() {
         Some((b"MAGC", payload)) if payload.len() >= 12 => {
-            if &payload[0..8] != STATE_MAGIC {
-                return None;
-            }
+            if &payload[0..8] != STATE_MAGIC { return None; }
             let version = u32::from_le_bytes(payload[8..12].try_into().unwrap());
             if version != STATE_VERSION {
                 let msg = format!(
-                    "Cannot load state: file version {} is not compatible with emulator version {}.\n\
-                     Please reset or load a compatible file.",
+                    "Cannot load state: file version {} is not compatible with \
+                     emulator version {}.\nPlease reset or load a compatible file.",
                     version, STATE_VERSION
                 );
                 if let Some(win) = web_sys::window() {
@@ -579,20 +612,30 @@ impl App {
     fn decode_state(cpu: &mut RiscVCpu, video: &mut VideoRegs, data: &[u8]) -> Result<(), String> {
         let iter = chunks(data).ok_or_else(|| "unrecognised state format".to_string())?;
         for (tag, payload) in iter {
-            let u32le = |o: usize| u32::from_le_bytes(payload[o..o+4].try_into().unwrap());
             match tag {
                 b"CPU " => {
                     if payload.len() < 128 { continue; }
+                    let u32le = |o: usize| u32::from_le_bytes(payload[o..o+4].try_into().unwrap());
                     cpu.pc = u32le(0);
                     cpu.regs[0] = 0;
                     for i in 1..32usize { cpu.regs[i] = u32le(i * 4); }
                 }
                 b"RAM " => {
-                    if payload.len() != RAM_SIZE { continue; }
-                    cpu.ram.copy_from_slice(payload);
+                    let Some((_base, device_size, _flags, init_data)) = parse_addr_hdr(payload)
+                        else { continue };
+                    // Route by base_addr when multiple RAM segments are supported.
+                    // For now accept only the single fixed segment.
+                    let copy_len = init_data.len().min(RAM_SIZE);
+                    cpu.ram[..copy_len].copy_from_slice(&init_data[..copy_len]);
+                    // Zero any remainder within device_size not covered by init_data.
+                    let zero_end = (device_size as usize).min(RAM_SIZE);
+                    if zero_end > copy_len { cpu.ram[copy_len..zero_end].fill(0); }
                 }
                 b"VID " => {
-                    if payload.len() < 20 { continue; }
+                    let Some((_base, _device_size, _flags, init_data)) = parse_addr_hdr(payload)
+                        else { continue };
+                    if init_data.len() < 20 { continue; }
+                    let u32le = |o: usize| u32::from_le_bytes(init_data[o..o+4].try_into().unwrap());
                     video.sh_width  = u32le(0).max(1);
                     video.sh_height = u32le(4).max(1);
                     video.sh_base   = u32le(8);
@@ -610,27 +653,27 @@ impl App {
     }
 
     fn export_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 * 8 + 12 + 128 + 20 + RAM_SIZE);
-        // MAGC chunk — must be first
+        let mut out = Vec::with_capacity(5 * 8 + 12 + 128 + ADDR_HDR + 20 + ADDR_HDR + RAM_SIZE);
+        // MAGC — must be first, non-addressable
         let mut magc = Vec::with_capacity(12);
         magc.extend_from_slice(STATE_MAGIC);
         magc.extend_from_slice(&STATE_VERSION.to_le_bytes());
         chunk_write(&mut out, b"MAGC", &magc);
-        // CPU chunk: [pc(4)][x0..x31(128)] — x0 always 0
+        // CPU  — non-addressable: [pc(4)][x1..x31(4 each)]
         let mut cpu_payload = Vec::with_capacity(128);
         cpu_payload.extend_from_slice(&self.cpu.pc.to_le_bytes());
         for i in 1..32 { cpu_payload.extend_from_slice(&self.cpu.regs[i].to_le_bytes()); }
         chunk_write(&mut out, b"CPU ", &cpu_payload);
-        // VID chunk: [sh_width(4)][sh_height(4)][sh_base(4)][sh_offset(4)][frame(4)]
-        let mut vid_payload = Vec::with_capacity(20);
-        vid_payload.extend_from_slice(&self.video.sh_width.to_le_bytes());
-        vid_payload.extend_from_slice(&self.video.sh_height.to_le_bytes());
-        vid_payload.extend_from_slice(&self.video.sh_base.to_le_bytes());
-        vid_payload.extend_from_slice(&self.video.sh_offset.to_le_bytes());
-        vid_payload.extend_from_slice(&self.video.frame.to_le_bytes());
-        chunk_write(&mut out, b"VID ", &vid_payload);
-        // RAM chunk
-        chunk_write(&mut out, b"RAM ", &self.cpu.ram);
+        // VID  — addressable: base=VID_BASE_ADDR, device_size=MMIO window (5 regs)
+        let mut vid_data = Vec::with_capacity(20);
+        vid_data.extend_from_slice(&self.video.sh_width.to_le_bytes());
+        vid_data.extend_from_slice(&self.video.sh_height.to_le_bytes());
+        vid_data.extend_from_slice(&self.video.sh_base.to_le_bytes());
+        vid_data.extend_from_slice(&self.video.sh_offset.to_le_bytes());
+        vid_data.extend_from_slice(&self.video.frame.to_le_bytes());
+        chunk_write_addr(&mut out, b"VID ", VID_BASE_ADDR, 5 * 4, 0, &vid_data);
+        // RAM  — addressable: base=RAM_BASE, device_size=RAM_SIZE
+        chunk_write_addr(&mut out, b"RAM ", RAM_BASE, RAM_SIZE as u32, 0, &self.cpu.ram);
         out
     }
 
@@ -1134,7 +1177,13 @@ async fn load_via_picker(win: &JsValue) -> Result<Option<Vec<u8>>, JsValue> {
 async fn opfs_dir() -> Result<JsValue, JsValue> {
     let window: JsValue = web_sys::window().unwrap().into();
     let navigator = Reflect::get(&window, &"navigator".into())?;
-    let storage   = Reflect::get(&navigator, &"storage".into())?;
+    if !navigator.is_object() {
+        return Err(JsValue::from_str("navigator is not available"));
+    }
+    let storage = Reflect::get(&navigator, &"storage".into())?;
+    if !storage.is_object() {
+        return Err(JsValue::from_str("navigator.storage is not available (non-secure context or unsupported browser)"));
+    }
     let get_dir = Reflect::get(&storage, &"getDirectory".into())?
         .dyn_into::<js_sys::Function>()?;
     let dir = JsFuture::from(
@@ -1144,7 +1193,10 @@ async fn opfs_dir() -> Result<JsValue, JsValue> {
 }
 
 pub async fn opfs_write(data: &[u8]) -> Result<(), JsValue> {
-    let dir = opfs_dir().await?;
+    let dir = match opfs_dir().await {
+        Ok(d) => d,
+        Err(_) => return Ok(()), // OPFS unavailable — skip silently
+    };
 
     let opts = js_sys::Object::new();
     Reflect::set(&opts, &"create".into(), &JsValue::TRUE)?;
@@ -1178,7 +1230,10 @@ pub async fn opfs_write(data: &[u8]) -> Result<(), JsValue> {
 }
 
 async fn opfs_read() -> Result<Option<Vec<u8>>, JsValue> {
-    let dir = opfs_dir().await?;
+    let dir = match opfs_dir().await {
+        Ok(d) => d,
+        Err(_) => return Ok(None), // OPFS unavailable — no saved state
+    };
 
     let get_fh = Reflect::get(&dir, &"getFileHandle".into())?
         .dyn_into::<js_sys::Function>()?;
