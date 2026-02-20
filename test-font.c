@@ -1,4 +1,5 @@
 void _start(void) __attribute__((section(".text.start")));
+static void console_putint(int x);
 
 #define FB     ((volatile unsigned char*)0x20200000)
 #define UARTX  ((volatile int*)0x10100000)
@@ -228,7 +229,7 @@ static unsigned char spleentt[CHAR_H*(128-32)] = {
     0x00, 0x00, 0x00, 0x0a, 0x05, 0x00, 0x00, 0x00,
 };
 
-/* scroll_top mirrors VIDREG[3]: byte offset of the top-left pixel in the
+/* scroll_top mirrors VIDREG[vid_offset]: byte offset of the top-left pixel in the
    ring buffer.  All character writes are adjusted by this value so that
    logical row 0 always maps to whatever the current top of the display is. */
 static unsigned scroll_top = 0;
@@ -241,20 +242,30 @@ static inline unsigned phys(unsigned scan_row, unsigned col) {
 }
 
 static void scroll_up(void) {
-    /* Advance scroll_top by one character row. */
-    scroll_top = (scroll_top + CHAR_H * VID_W) % FB_SIZE;
+    // Smooth scrolling, a 40 year old dream
+    for (int i = 0; i < CHAR_H; ++i) {
+	/* Advance scroll_top by one row. */
+	scroll_top = (scroll_top + VID_W) % FB_SIZE;
+	/* Write new shadow offset and wait for the next vsync so the change
+	   takes effect before we clear and draw into the new bottom row. */
+	VIDREG[vid_offset] = scroll_top;
 
-    /* Write new shadow offset and wait for the next vsync so the change
-       takes effect before we clear and draw into the new bottom row. */
-    VIDREG[3] = scroll_top;
-    unsigned f = VIDREG[4];
-    while (VIDREG[4] == f)
-        ;
+	/* Clear the newly exposed bottom character row. */
+	unsigned start = phys((unsigned)ROWS * CHAR_H, 0);
+	unsigned char *p = (unsigned char*)FB + start;
+	unsigned char *p_end = (unsigned char*)FB + FB_SIZE;
+	unsigned char *p_start = (unsigned char*)FB + scroll_top;
+	// XXX still waaay too slow
+	for (unsigned i = 0; i < VID_W; i++) {
+	    *p++ = 0;
+	    if (p == p_end)
+		p = p_start;
+	}
 
-    /* Clear the newly exposed bottom character row. */
-    unsigned start = phys((unsigned)(ROWS - 1) * CHAR_H, 0);
-    for (unsigned i = 0; i < CHAR_H * VID_W; i++)
-        FB[(start + i) % FB_SIZE] = 0;
+	unsigned f = VIDREG[vid_frameno];
+	while (VIDREG[vid_frameno] == f)
+	    ;
+    }
 }
 
 static void vid_render_char(int x, int y, char c) {
@@ -268,8 +279,7 @@ static void vid_render_char(int x, int y, char c) {
 }
 
 static void console_putc(char c) {
-    uart_putc(c);
-
+    //    uart_putc(c);
     if (' ' <= c && c < 127) {
         vid_render_char(cursor_x, cursor_y, c);
         cursor_x++;
@@ -289,7 +299,7 @@ static void console_putc(char c) {
 	    }
 	    vid_render_char(cursor_x, cursor_y, ' ');
         }
-    } else {
+    } else if (c == '#') {
 	static char hex[16] = "0123456789abcdef";
 	console_putc('\\');
 	console_putc('x');
@@ -297,6 +307,18 @@ static void console_putc(char c) {
 	console_putc(hex[(c >> 8) & 15]);
 	console_putc(hex[(c >> 4) & 15]);
 	console_putc(hex[(c >> 0) & 15]);
+
+	// EXPERIMENT:
+	console_putint(VIDREG[vid_frameno]);
+	console_putc('\n');
+
+	unsigned size = VIDREG[vid_width] * VIDREG[vid_height];
+	for (;;) {
+	    VIDREG[vid_offset] = (VIDREG[vid_offset] + VIDREG[vid_width]) % size;
+	    unsigned f = VIDREG[vid_frameno];
+	    while (VIDREG[vid_frameno] == f)
+		;
+	}
     }
 
     if (cursor_y == ROWS) {
@@ -310,6 +332,17 @@ static void console_puts(char *s) {
         console_putc(*s++);
 }
 
+static void console_putint(int x) {
+  if (x < 0) {
+    console_putc('-');
+    x = -x;
+  }
+
+  if (10 <= x)
+    console_putint(x / 10);
+  console_putc('0' + (x % 10));
+}
+
 void _start() {
     /* Point the display at our framebuffer (2 MiB past code base). */
     VIDREG[vid_base] = (unsigned int)FB;
@@ -319,7 +352,16 @@ void _start() {
     cursor_fg = 255;
     cursor_bg = 128;
 
-    console_puts("Welcome to RV32IM on WASM demo ver 2\n\nPlease type something: ");
-    for (;;)
-        console_putc(uart_getc());
+    console_puts("Hi Hugo!\n");
+    console_puts("Welcome to RV32IM on WASM demo ver 4\n\nPlease type something: ");
+    for (;;) {
+      int c = uart_getc();
+      if (c == '!') {
+	for (int i = 1; i < 100000; i += i+1) {
+	  console_putint(i);
+	  console_putc('\n');
+	}
+      }
+      console_putc(c);
+    }
 }

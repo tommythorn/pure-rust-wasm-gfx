@@ -163,7 +163,7 @@ impl VideoRegs {
             0x08 => self.sh_base,
             0x0C => self.sh_offset,
             0x10 => self.frame,
-            _    => 0,
+            _    => 255,
         }
     }
 
@@ -209,20 +209,20 @@ impl RiscVCpu {
         if addr >= UART_BASE && addr < UART_BASE + 0x10 {
             return (uart.read_reg(addr - UART_BASE) & 0xFF) as u8;
         }
-        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x10 {
+        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x14 {
             return (video.read_reg(addr - VID_BASE_ADDR) & 0xFF) as u8;
         }
         if let Some(o) = Self::ram_off(addr) {
             return self.ram[o];
         }
-        0
+        0xEE
     }
 
     fn rw(&self, addr: u32, uart: &mut Uart, video: &mut VideoRegs) -> u32 {
         if addr >= UART_BASE && addr < UART_BASE + 0x10 {
             return uart.read_reg(addr - UART_BASE);
         }
-        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x10 {
+        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x14 {
             return video.read_reg(addr - VID_BASE_ADDR);
         }
         if let Some(o) = Self::ram_off(addr) {
@@ -681,10 +681,14 @@ impl App {
                 let c = if let Some(o) = RiscVCpu::ram_off(pixel_addr) {
                     if o < self.cpu.ram.len() { self.cpu.ram[o] } else { 0 }
                 } else { 0 };
+		// extract
+		let (r,g,b) = ((c >> 5) & 7, (c >> 2) & 7, (c >> 0) & 3);
+		// scale to (255, 255, 255)
+		let (r,g,b) = ((r as u32 * 291 + 4) / 8, (g as u32 * 291 + 4) / 8, b as u32 * 85);
                 let o = i * 4;
-                self.framebuffer_rgba[o]     = ((c >> 5) & 7) * 36;
-                self.framebuffer_rgba[o + 1] = ((c >> 2) & 7) * 36;
-                self.framebuffer_rgba[o + 2] = (c & 3) * 85;
+                self.framebuffer_rgba[o]     = r as u8;
+                self.framebuffer_rgba[o + 1] = g as u8;
+                self.framebuffer_rgba[o + 2] = b as u8;
                 self.framebuffer_rgba[o + 3] = 255;
             }
             let img = ImageData::new_with_u8_clamped_array_and_sh(
@@ -992,6 +996,7 @@ fn setup_app(
     }
 
     setup_keyboard_events(&hidden_input, app.clone())?;
+    let _ = hidden_input.focus();
     start_animation_loop(window.clone(), app)
 }
 
