@@ -142,9 +142,9 @@ impl VideoRegs {
         }
     }
 
-    /*fn total(&self) -> usize {
+    fn total(&self) -> usize {
         (self.width * self.height) as usize
-    }*/
+    }
 
     // Called by the renderer at the top of every frame.
     fn latch_and_tick(&mut self) {
@@ -185,7 +185,6 @@ struct RiscVCpu {
     regs: [u32; 32],
     pc: u32,
     ram: Vec<u8>,
-    pub log_limit: usize,
 }
 
 impl RiscVCpu {
@@ -194,7 +193,6 @@ impl RiscVCpu {
             regs: [0u32; 32],
             pc: RAM_BASE,
             ram: vec![0u8; RAM_SIZE],
-	    log_limit: 100,
         }
     }
 
@@ -273,10 +271,6 @@ impl RiscVCpu {
     }
 
     fn step(&mut self, uart: &mut Uart, video: &mut VideoRegs) {
-        if self.log_limit > 0 {
-	    web_sys::console::log_1(&format!("ifetch: {:x} ({})", self.pc, self.log_limit).into());
-	    self.log_limit -= 1;
-	}
         let inst = self.rw(self.pc, uart, video);
         let opcode = inst & 0x7F;
         let rd = ((inst >> 7) & 0x1F) as usize;
@@ -541,7 +535,6 @@ impl App {
         cpu.regs[0] = 0;
         for i in 1..32usize { cpu.regs[i] = w(32 + i * 4); }
         cpu.ram.copy_from_slice(&data[160..160 + RAM_SIZE]);
-	cpu.log_limit = 100;
         Ok(())
     }
 
@@ -651,12 +644,23 @@ impl App {
 // ── entry point ───────────────────────────────────────────────────────────────
 
 #[wasm_bindgen(start)]
-pub async fn main() -> Result<(), JsValue> {
+pub fn main() {
     console_error_panic_hook::set_once();
-    let window = web_sys::window().unwrap();
-    let document = window.document().unwrap();
-    let initial_state = opfs_read().await.ok().flatten();
-    setup_app(&document, &window, initial_state)
+    web_sys::console::log_1(&"[rv32] starting".into());
+    spawn_local(async {
+        web_sys::console::log_1(&"[rv32] reading OPFS state".into());
+        let initial_state = match opfs_read().await {
+            Ok(s) => { web_sys::console::log_1(&format!("[rv32] OPFS read ok, state={}", s.is_some()).into()); s }
+            Err(e) => { web_sys::console::warn_1(&format!("[rv32] OPFS read failed: {:?}", e).into()); None }
+        };
+        let window = web_sys::window().unwrap();
+        let document = window.document().unwrap();
+        web_sys::console::log_1(&"[rv32] calling setup_app".into());
+        match setup_app(&document, &window, initial_state) {
+            Ok(()) => web_sys::console::log_1(&"[rv32] setup_app ok".into()),
+            Err(e) => web_sys::console::error_1(&format!("[rv32] setup_app failed: {:?}", e).into()),
+        }
+    });
 }
 
 // ── DOM ───────────────────────────────────────────────────────────────────────
@@ -945,7 +949,10 @@ fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Resul
 
 async fn opfs_dir() -> Result<JsValue, JsValue> {
     let storage = web_sys::window().unwrap().navigator().storage();
-    JsFuture::from(storage.get_directory()).await
+    web_sys::console::log_1(&"[rv32] calling getDirectory".into());
+    let dir = JsFuture::from(storage.get_directory()).await?;
+    web_sys::console::log_1(&"[rv32] getDirectory ok".into());
+    Ok(dir)
 }
 
 pub async fn opfs_write(data: &[u8]) -> Result<(), JsValue> {
