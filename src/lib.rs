@@ -746,11 +746,12 @@ fn setup_app(
     let controls = document.create_element("div")?;
     controls.set_id("controls");
 
-    let download_btn = document
+    let load_btn = document
         .create_element("button")?
         .dyn_into::<HtmlButtonElement>()?;
-    download_btn.set_text_content(Some("💾 Save State"));
+    load_btn.set_text_content(Some("📂 Load"));
 
+    // Hidden input — fallback for browsers without showOpenFilePicker (iOS Safari)
     let upload_input = document
         .create_element("input")?
         .dyn_into::<HtmlInputElement>()?;
@@ -758,19 +759,19 @@ fn setup_app(
     upload_input.set_id("upload-input");
     upload_input.set_accept(".riscv");
 
-    let upload_label = document.create_element("label")?;
-    upload_label.set_attribute("for", "upload-input")?;
-    upload_label.set_text_content(Some("📂 Load State"));
-    upload_label.set_class_name("button");
+    let save_btn = document
+        .create_element("button")?
+        .dyn_into::<HtmlButtonElement>()?;
+    save_btn.set_text_content(Some("💾 Save"));
 
     let reset_btn = document
         .create_element("button")?
         .dyn_into::<HtmlButtonElement>()?;
     reset_btn.set_text_content(Some("🔄 Reset"));
 
-    controls.append_child(&download_btn)?;
-    controls.append_child(&upload_label)?;
+    controls.append_child(&load_btn)?;
     controls.append_child(&upload_input)?;
+    controls.append_child(&save_btn)?;
     controls.append_child(&reset_btn)?;
     body.append_child(&controls)?;
 
@@ -872,52 +873,85 @@ fn setup_app(
 
     let app = Rc::new(RefCell::new(App::new(ctx, initial_state)));
 
-    // Download
+    // Save
     {
         let app_c = app.clone();
         let doc_c = document.clone();
         let cb = Closure::wrap(Box::new(move || {
             let data = app_c.borrow().export_state();
-            let arr = js_sys::Uint8Array::from(&data[..]);
-            let parts = js_sys::Array::new();
-            parts.push(&arr);
-            let props = BlobPropertyBag::new();
-            props.set_type("application/octet-stream");
-            if let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &props) {
-                if let Ok(url) = Url::create_object_url_with_blob(&blob) {
-                    let a = doc_c
-                        .create_element("a")
-                        .unwrap()
-                        .dyn_into::<HtmlAnchorElement>()
-                        .unwrap();
-                    a.set_href(&url);
-                    a.set_download("riscv_state.riscv");
-                    a.click();
-                    let _ = Url::revoke_object_url(&url);
-                }
+            let win: JsValue = web_sys::window().unwrap().into();
+            // Try showSaveFilePicker (Chrome/Edge desktop); fall back to blob anchor (Safari/Firefox)
+            if Reflect::get(&win, &"showSaveFilePicker".into())
+                .ok()
+                .filter(|v| v.is_function())
+                .is_some()
+            {
+                let win2   = win.clone();
+                let doc_c2 = doc_c.clone();
+                spawn_local(async move {
+                    if let Err(_) = save_via_picker(&win2, &data).await {
+                        // picker cancelled or failed — silent
+                        let _ = doc_c2; // keep alive
+                    }
+                });
+            } else {
+                save_via_blob(&doc_c, &data);
             }
         }) as Box<dyn FnMut()>);
-        download_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+        save_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
         cb.forget();
     }
 
-    // Upload
+    // Load
     {
-        let app_c = app.clone();
-        let cb = Closure::wrap(Box::new(move |e: web_sys::Event| {
-            let input = e.target().unwrap().dyn_into::<HtmlInputElement>().unwrap();
-            if let Some(files) = input.files() {
+        let app_c  = app.clone();
+        let input_c = upload_input.clone();
+        let load_cb = Closure::wrap(Box::new(move || {
+            let win: JsValue = web_sys::window().unwrap().into();
+            if Reflect::get(&win, &"showOpenFilePicker".into())
+                .ok()
+                .filter(|v| v.is_function())
+                .is_some()
+            {
+                let app_c2 = app_c.clone();
+                spawn_local(async move {
+                    match load_via_picker(&win).await {
+                        Ok(Some(data)) => {
+                            let mut app = app_c2.borrow_mut();
+                            match app.import_state(&data) {
+                                Ok(()) => web_sys::console::log_1(&"State loaded.".into()),
+                                Err(e) => web_sys::console::error_1(&e.into()),
+                            }
+                        }
+                        Ok(None) => {} // cancelled
+                        Err(e)   => web_sys::console::error_1(&format!("Load failed: {:?}", e).into()),
+                    }
+                });
+            } else {
+                // Safari fallback: clear value first so change fires even for same filename
+                input_c.set_value("");
+                let _ = input_c.click();
+            }
+        }) as Box<dyn FnMut()>);
+        load_btn.add_event_listener_with_callback("click", load_cb.as_ref().unchecked_ref())?;
+        load_cb.forget();
+
+        // Hidden-input change handler (fallback path)
+        let app_c2   = app.clone();
+        let input_c2 = upload_input.clone();
+        let change_cb = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+            if let Some(files) = input_c2.files() {
                 if let Some(file) = files.get(0) {
-                    let reader = FileReader::new().unwrap();
-                    let app_c2 = app_c.clone();
+                    let reader  = FileReader::new().unwrap();
+                    let app_cc  = app_c2.clone();
                     let on_load = Closure::wrap(Box::new(move |e: ProgressEvent| {
                         let reader = e.target().unwrap().dyn_into::<FileReader>().unwrap();
                         if let Ok(result) = reader.result() {
                             if let Ok(ab) = result.dyn_into::<js_sys::ArrayBuffer>() {
                                 let data = js_sys::Uint8Array::new(&ab).to_vec();
-                                match app_c2.borrow_mut().import_state(&data) {
+                                match app_cc.borrow_mut().import_state(&data) {
                                     Ok(()) => web_sys::console::log_1(&"State loaded.".into()),
-                                    Err(msg) => web_sys::console::error_1(&msg.into()),
+                                    Err(e) => web_sys::console::error_1(&e.into()),
                                 }
                             }
                         }
@@ -928,8 +962,8 @@ fn setup_app(
                 }
             }
         }) as Box<dyn FnMut(_)>);
-        upload_input.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref())?;
-        cb.forget();
+        upload_input.add_event_listener_with_callback("change", change_cb.as_ref().unchecked_ref())?;
+        change_cb.forget();
     }
 
     // Reset
@@ -1013,6 +1047,73 @@ fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Resul
     }) as Box<dyn FnMut(f64)>));
     window.request_animation_frame(g.borrow().as_ref().unwrap().as_ref().unchecked_ref())?;
     Ok(())
+}
+
+// ── File picker helpers ───────────────────────────────────────────────────────
+
+async fn save_via_picker(win: &JsValue, data: &[u8]) -> Result<(), JsValue> {
+    let opts = js_sys::Object::new();
+    Reflect::set(&opts, &"suggestedName".into(), &"riscv_state.riscv".into())?;
+    let show = Reflect::get(win, &"showSaveFilePicker".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let fh = JsFuture::from(
+        show.call1(win, &opts)?.dyn_into::<js_sys::Promise>()?
+    ).await?;
+    let create_writable = Reflect::get(&fh, &"createWritable".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let writable = JsFuture::from(
+        create_writable.call0(&fh)?.dyn_into::<js_sys::Promise>()?
+    ).await?;
+    let arr = js_sys::Uint8Array::from(data);
+    let write_fn = Reflect::get(&writable, &"write".into())?
+        .dyn_into::<js_sys::Function>()?;
+    JsFuture::from(write_fn.call1(&writable, &arr)?.dyn_into::<js_sys::Promise>()?).await?;
+    let close_fn = Reflect::get(&writable, &"close".into())?
+        .dyn_into::<js_sys::Function>()?;
+    JsFuture::from(close_fn.call0(&writable)?.dyn_into::<js_sys::Promise>()?).await?;
+    Ok(())
+}
+
+fn save_via_blob(document: &Document, data: &[u8]) {
+    let arr   = js_sys::Uint8Array::from(data);
+    let parts = js_sys::Array::new();
+    parts.push(&arr);
+    let props = BlobPropertyBag::new();
+    props.set_type("application/octet-stream");
+    if let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &props) {
+        if let Ok(url) = Url::create_object_url_with_blob(&blob) {
+            if let Ok(Ok(a)) = document.create_element("a").map(|e| e.dyn_into::<HtmlAnchorElement>()) {
+                a.set_href(&url);
+                a.set_download("riscv_state.riscv");
+                a.click();
+                let _ = Url::revoke_object_url(&url);
+            }
+        }
+    }
+}
+
+/// Returns Ok(None) if the user cancelled the picker.
+async fn load_via_picker(win: &JsValue) -> Result<Option<Vec<u8>>, JsValue> {
+    let show = Reflect::get(win, &"showOpenFilePicker".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let result = JsFuture::from(
+        show.call0(win)?.dyn_into::<js_sys::Promise>()?
+    ).await;
+    let list = match result {
+        Err(e) => {
+            // AbortError means the user cancelled — not a real error
+            let name = Reflect::get(&e, &"name".into()).unwrap_or(JsValue::UNDEFINED);
+            if name == JsValue::from_str("AbortError") { return Ok(None); }
+            return Err(e);
+        }
+        Ok(v) => v,
+    };
+    let fh      = Reflect::get(&list, &"0".into())?;
+    let get_file = Reflect::get(&fh, &"getFile".into())?.dyn_into::<js_sys::Function>()?;
+    let file    = JsFuture::from(get_file.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
+    let ab_fn   = Reflect::get(&file, &"arrayBuffer".into())?.dyn_into::<js_sys::Function>()?;
+    let ab      = JsFuture::from(ab_fn.call0(&file)?.dyn_into::<js_sys::Promise>()?).await?;
+    Ok(Some(js_sys::Uint8Array::new(&ab.dyn_into::<js_sys::ArrayBuffer>()?.into()).to_vec()))
 }
 
 // ── OPFS ─────────────────────────────────────────────────────────────────────
