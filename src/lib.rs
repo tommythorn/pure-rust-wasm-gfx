@@ -31,15 +31,16 @@ use web_sys::{
 
 const OPFS_FILENAME: &str = "state.riscv";
 
-const WIDTH: u32 = 640;
-const HEIGHT: u32 = 480;
-
-const RAM_BASE: u32 = 0x8000_0000;
-const RAM_SIZE: usize = 1 * 1024 * 1024;
-const FB_START: u32 = 0x1000_0000;
-const FB_SIZE: usize = (WIDTH * HEIGHT) as usize;
+const RAM_BASE: u32 = 0x2000_0000;  // 512 MiB — below this is framebuffer space
+const RAM_SIZE: usize = 4 * 1024 * 1024;
+const VID_BASE_ADDR: u32 = 0x1000_0000;  // video control registers
 const UART_BASE: u32 = 0x1010_0000;
 const UART_RXDATA: u32 = 0x04;
+
+// Default video geometry
+const VID_DEFAULT_WIDTH:  u32 = 640;
+const VID_DEFAULT_HEIGHT: u32 = 480;
+const VID_DEFAULT_BASE:   u32 = RAM_BASE;
 
 // ── UART ─────────────────────────────────────────────────────────────────────
 
@@ -97,12 +98,94 @@ impl Uart {
     }
 }
 
+// ── Video ─────────────────────────────────────────────────────────────────────
+//
+// Register map (all 32-bit, word-aligned at VID_BASE_ADDR):
+//   0x00  WIDTH   r/w — shadow display width
+//   0x04  HEIGHT  r/w — shadow display height
+//   0x08  BASE    r/w — shadow RAM address of pixel 0
+//   0x0C  OFFSET  r/w — shadow scroll offset (wraps within WIDTH×HEIGHT)
+//   0x10  FRAME   r/o — free-running vsync counter; increments after each
+//                       shadow→live latch, so changes exactly once per frame
+//
+// The CPU writes to the shadow registers.  At the start of every rendered
+// frame the host latches shadow→live and then increments FRAME.  This gives
+// a clean vsync primitive: spin until FRAME changes, then your new values
+// are guaranteed to be live for the coming frame with no tearing.
+
+struct VideoRegs {
+    // live values — used by the renderer
+    width:  u32,
+    height: u32,
+    base:   u32,
+    offset: u32,
+    frame:  u32,
+    // shadow values — written by the CPU
+    sh_width:  u32,
+    sh_height: u32,
+    sh_base:   u32,
+    sh_offset: u32,
+}
+
+impl VideoRegs {
+    fn new() -> Self {
+        Self {
+            width:  VID_DEFAULT_WIDTH,
+            height: VID_DEFAULT_HEIGHT,
+            base:   VID_DEFAULT_BASE,
+            offset: 0,
+            frame:  0,
+            sh_width:  VID_DEFAULT_WIDTH,
+            sh_height: VID_DEFAULT_HEIGHT,
+            sh_base:   VID_DEFAULT_BASE,
+            sh_offset: 0,
+        }
+    }
+
+    /*fn total(&self) -> usize {
+        (self.width * self.height) as usize
+    }*/
+
+    // Called by the renderer at the top of every frame.
+    fn latch_and_tick(&mut self) {
+        self.width  = self.sh_width;
+        self.height = self.sh_height;
+        self.base   = self.sh_base;
+        let total   = self.sh_width * self.sh_height;
+        self.offset = if total > 0 { self.sh_offset % total } else { 0 };
+        self.frame  = self.frame.wrapping_add(1);
+    }
+
+    fn read_reg(&self, off: u32) -> u32 {
+        match off {
+            0x00 => self.sh_width,
+            0x04 => self.sh_height,
+            0x08 => self.sh_base,
+            0x0C => self.sh_offset,
+            0x10 => self.frame,
+            _    => 0,
+        }
+    }
+
+    fn write_reg(&mut self, off: u32, v: u32) {
+        match off {
+            0x00 => self.sh_width  = v.max(1),
+            0x04 => self.sh_height = v.max(1),
+            0x08 => self.sh_base   = v,
+            0x0C => self.sh_offset = v,
+            0x10 => {} // FRAME is read-only
+            _ => {}
+        }
+    }
+}
+
 // ── CPU ───────────────────────────────────────────────────────────────────────
 
 struct RiscVCpu {
     regs: [u32; 32],
     pc: u32,
     ram: Vec<u8>,
+    pub log_limit: usize,
 }
 
 impl RiscVCpu {
@@ -111,6 +194,7 @@ impl RiscVCpu {
             regs: [0u32; 32],
             pc: RAM_BASE,
             ram: vec![0u8; RAM_SIZE],
+	    log_limit: 100,
         }
     }
 
@@ -123,12 +207,12 @@ impl RiscVCpu {
         }
     }
 
-    fn rb(&self, addr: u32, fb: &[u8], uart: &mut Uart) -> u8 {
+    fn rb(&self, addr: u32, uart: &mut Uart, video: &mut VideoRegs) -> u8 {
         if addr >= UART_BASE && addr < UART_BASE + 0x10 {
             return (uart.read_reg(addr - UART_BASE) & 0xFF) as u8;
         }
-        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
-            return fb[(addr - FB_START) as usize];
+        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x10 {
+            return (video.read_reg(addr - VID_BASE_ADDR) & 0xFF) as u8;
         }
         if let Some(o) = Self::ram_off(addr) {
             return self.ram[o];
@@ -136,17 +220,12 @@ impl RiscVCpu {
         0
     }
 
-    fn rw(&self, addr: u32, fb: &[u8], uart: &mut Uart) -> u32 {
+    fn rw(&self, addr: u32, uart: &mut Uart, video: &mut VideoRegs) -> u32 {
         if addr >= UART_BASE && addr < UART_BASE + 0x10 {
             return uart.read_reg(addr - UART_BASE);
         }
-        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
-            let o = (addr - FB_START) as usize;
-            return if o + 3 < FB_SIZE {
-                u32::from_le_bytes(fb[o..o + 4].try_into().unwrap())
-            } else {
-                0
-            };
+        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x10 {
+            return video.read_reg(addr - VID_BASE_ADDR);
         }
         if let Some(o) = Self::ram_off(addr) {
             return if o + 3 <= RAM_SIZE {
@@ -158,13 +237,18 @@ impl RiscVCpu {
         0
     }
 
-    fn wb(&mut self, addr: u32, v: u8, fb: &mut [u8], uart: &mut Uart) {
+    fn wb(&mut self, addr: u32, v: u8, uart: &mut Uart, video: &mut VideoRegs) {
         if addr >= UART_BASE && addr < UART_BASE + 0x10 {
             uart.write_reg(addr - UART_BASE, v as u32);
             return;
         }
-        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
-            fb[(addr - FB_START) as usize] = v;
+        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x10 {
+            // byte writes to video regs do a read-modify-write on the 32-bit reg
+            let off = addr - VID_BASE_ADDR;
+            let shift = (off & 3) * 8;
+            let old = video.read_reg(off & !3);
+            let new = (old & !(0xFF << shift)) | ((v as u32) << shift);
+            video.write_reg(off & !3, new);
             return;
         }
         if let Some(o) = Self::ram_off(addr) {
@@ -172,16 +256,13 @@ impl RiscVCpu {
         }
     }
 
-    fn ww(&mut self, addr: u32, v: u32, fb: &mut [u8], uart: &mut Uart) {
+    fn ww(&mut self, addr: u32, v: u32, uart: &mut Uart, video: &mut VideoRegs) {
         if addr >= UART_BASE && addr < UART_BASE + 0x10 {
             uart.write_reg(addr - UART_BASE, v);
             return;
         }
-        if addr >= FB_START && addr < FB_START + FB_SIZE as u32 {
-            let o = (addr - FB_START) as usize;
-            if o + 3 < FB_SIZE {
-                fb[o..o + 4].copy_from_slice(&v.to_le_bytes());
-            }
+        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x10 {
+            video.write_reg(addr - VID_BASE_ADDR, v);
             return;
         }
         if let Some(o) = Self::ram_off(addr) {
@@ -191,8 +272,12 @@ impl RiscVCpu {
         }
     }
 
-    fn step(&mut self, fb: &mut [u8], uart: &mut Uart) {
-        let inst = self.rw(self.pc, fb, uart);
+    fn step(&mut self, uart: &mut Uart, video: &mut VideoRegs) {
+        if self.log_limit > 0 {
+	    web_sys::console::log_1(&format!("ifetch: {:x} ({})", self.pc, self.log_limit).into());
+	    self.log_limit -= 1;
+	}
+        let inst = self.rw(self.pc, uart, video);
         let opcode = inst & 0x7F;
         let rd = ((inst >> 7) & 0x1F) as usize;
         let f3 = (inst >> 12) & 0x7;
@@ -259,17 +344,17 @@ impl RiscVCpu {
             0x03 => {
                 let addr = r!(rs1).wrapping_add(imm_i);
                 let v = match f3 {
-                    0 => self.rb(addr, fb, uart) as i8 as u32,
+                    0 => self.rb(addr, uart, video) as i8 as u32,
                     1 => {
-                        let lo = self.rb(addr, fb, uart) as u32;
-                        let hi = self.rb(addr + 1, fb, uart) as u32;
+                        let lo = self.rb(addr, uart, video) as u32;
+                        let hi = self.rb(addr + 1, uart, video) as u32;
                         (((hi << 8) | lo) as i16) as u32
                     }
-                    2 => self.rw(addr, fb, uart),
-                    4 => self.rb(addr, fb, uart) as u32,
+                    2 => self.rw(addr, uart, video),
+                    4 => self.rb(addr, uart, video) as u32,
                     5 => {
-                        let lo = self.rb(addr, fb, uart) as u32;
-                        let hi = self.rb(addr + 1, fb, uart) as u32;
+                        let lo = self.rb(addr, uart, video) as u32;
+                        let hi = self.rb(addr + 1, uart, video) as u32;
                         (hi << 8) | lo
                     }
                     _ => 0,
@@ -280,12 +365,12 @@ impl RiscVCpu {
                 let imm = sign_ext(((inst >> 25) & 0x7F) << 5 | (inst >> 7) & 0x1F, 12);
                 let addr = r!(rs1).wrapping_add(imm);
                 match f3 {
-                    0 => self.wb(addr, r!(rs2) as u8, fb, uart),
+                    0 => self.wb(addr, r!(rs2) as u8, uart, video),
                     1 => {
-                        self.wb(addr, r!(rs2) as u8, fb, uart);
-                        self.wb(addr + 1, (r!(rs2) >> 8) as u8, fb, uart);
+                        self.wb(addr, r!(rs2) as u8, uart, video);
+                        self.wb(addr + 1, (r!(rs2) >> 8) as u8, uart, video);
                     }
-                    2 => self.ww(addr, r!(rs2), fb, uart),
+                    2 => self.ww(addr, r!(rs2), uart, video),
                     _ => {}
                 }
             }
@@ -405,10 +490,10 @@ fn sign_ext(v: u32, bits: u32) -> u32 {
 
 struct App {
     ctx: CanvasRenderingContext2d,
-    framebuffer: Vec<u8>,
     framebuffer_rgba: Vec<u8>,
     cpu: RiscVCpu,
     uart: Uart,
+    video: VideoRegs,
     keys_pressed: HashSet<String>,
     last_render: f64,
     last_save: f64,
@@ -417,43 +502,57 @@ struct App {
 impl App {
     fn new(ctx: CanvasRenderingContext2d, initial_state: Option<Vec<u8>>) -> Self {
         let mut cpu = RiscVCpu::new();
-        let mut framebuffer = vec![0u8; FB_SIZE];
+        let mut video = VideoRegs::new();
         if let Some(data) = initial_state {
-            // Reuse import_state logic inline; can't call self.import_state yet
-            let expected = 128 + RAM_SIZE + FB_SIZE;
-            if data.len() == expected {
-                cpu.pc = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                cpu.regs[0] = 0;
-                for i in 1..32usize {
-                    let o = i * 4;
-                    cpu.regs[i] = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
-                }
-                cpu.ram.copy_from_slice(&data[128..128 + RAM_SIZE]);
-                framebuffer.copy_from_slice(&data[128 + RAM_SIZE..]);
-            }
+            let _ = Self::decode_state(&mut cpu, &mut video, &data);
         }
+        let rgba_len = (video.width * video.height) as usize * 4;
         Self {
             ctx,
-            framebuffer,
-            framebuffer_rgba: vec![0u8; WIDTH as usize * HEIGHT as usize * 4],
+            framebuffer_rgba: vec![0u8; rgba_len],
             cpu,
             uart: Uart::new(),
+            video,
             keys_pressed: HashSet::new(),
             last_render: 0.0,
             last_save: 0.0,
         }
     }
 
+    // State layout: [sh_width(4)][sh_height(4)][sh_base(4)][sh_offset(4)][frame(4)][_pad(12)]
+    //               [pc(4)][x1..x31(4*31)] = 20+12+128 = 160 bytes header, then RAM_SIZE bytes
+    fn decode_state(cpu: &mut RiscVCpu, video: &mut VideoRegs, data: &[u8]) -> Result<(), String> {
+        let expected = 160 + RAM_SIZE;
+        if data.len() != expected {
+            return Err(format!("bad size {} (want {})", data.len(), expected));
+        }
+        let w = |o: usize| u32::from_le_bytes(data[o..o+4].try_into().unwrap());
+        video.sh_width  = w(0).max(1);
+        video.sh_height = w(4).max(1);
+        video.sh_base   = w(8);
+        video.sh_offset = w(12);
+        video.frame     = w(16);
+        // live values start latched to shadow so first frame is correct
+        video.width  = video.sh_width;
+        video.height = video.sh_height;
+        video.base   = video.sh_base;
+        video.offset = video.sh_offset;
+        cpu.pc = w(32); // 32 = after 20 bytes used + 12 pad
+        cpu.regs[0] = 0;
+        for i in 1..32usize { cpu.regs[i] = w(32 + i * 4); }
+        cpu.ram.copy_from_slice(&data[160..160 + RAM_SIZE]);
+	cpu.log_limit = 100;
+        Ok(())
+    }
+
     fn handle_keypress(&mut self, key: &str) {
         match key {
-            "Enter" => self.uart.push_char('\n'),
+            "Enter"     => self.uart.push_char('\n'),
             "Backspace" => self.uart.push_char('\x08'),
-            "Tab" => self.uart.push_char('\t'),
-            "Escape" => self.uart.push_char('\x1b'),
+            "Tab"       => self.uart.push_char('\t'),
+            "Escape"    => self.uart.push_char('\x1b'),
             k if k.len() == 1 => {
-                if let Some(c) = k.chars().next() {
-                    self.uart.push_char(c);
-                }
+                if let Some(c) = k.chars().next() { self.uart.push_char(c); }
             }
             _ => {}
         }
@@ -465,22 +564,44 @@ impl App {
         const SAVE_INTVL: f64 = 1000.0;
 
         for _ in 0..BATCH {
-            self.cpu.step(&mut self.framebuffer, &mut self.uart);
+            self.cpu.step(&mut self.uart, &mut self.video);
         }
 
         if now - self.last_render >= RENDER_INTVL {
-            for i in 0..FB_SIZE {
-                let c = self.framebuffer[i];
+            // Latch shadow → live and increment frame counter before rendering.
+            // Everything below uses the now-stable live values.
+            self.video.latch_and_tick();
+
+            let w = self.video.width as usize;
+            let h = self.video.height as usize;
+            let total = w * h;
+            let base  = self.video.base;
+            let off   = self.video.offset as usize;
+
+            // Resize canvas and RGBA buffer if video mode changed
+            if let Some(canvas) = self.ctx.canvas() {
+                if canvas.width() != w as u32 || canvas.height() != h as u32 {
+                    canvas.set_width(w as u32);
+                    canvas.set_height(h as u32);
+                    self.framebuffer_rgba.resize(total * 4, 0);
+                }
+            }
+
+            for i in 0..total {
+                let pixel_addr = base.wrapping_add(((off + i) % total) as u32);
+                let c = if let Some(o) = RiscVCpu::ram_off(pixel_addr) {
+                    if o < self.cpu.ram.len() { self.cpu.ram[o] } else { 0 }
+                } else { 0 };
                 let o = i * 4;
-                self.framebuffer_rgba[o] = ((c >> 5) & 7) * 36;
+                self.framebuffer_rgba[o]     = ((c >> 5) & 7) * 36;
                 self.framebuffer_rgba[o + 1] = ((c >> 2) & 7) * 36;
                 self.framebuffer_rgba[o + 2] = (c & 3) * 85;
                 self.framebuffer_rgba[o + 3] = 255;
             }
             let img = ImageData::new_with_u8_clamped_array_and_sh(
                 wasm_bindgen::Clamped(&self.framebuffer_rgba),
-                WIDTH,
-                HEIGHT,
+                w as u32,
+                h as u32,
             )?;
             self.ctx.put_image_data(&img, 0.0, 0.0)?;
             self.last_render = now;
@@ -488,55 +609,42 @@ impl App {
 
         if now - self.last_save >= SAVE_INTVL {
             let data = self.export_state();
-            spawn_local(async move {
-                let _ = opfs_write(&data).await;
-            });
+            spawn_local(async move { let _ = opfs_write(&data).await; });
             self.last_save = now;
         }
         Ok(())
     }
 
     fn export_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(128 + RAM_SIZE + FB_SIZE);
+        let mut out = Vec::with_capacity(160 + RAM_SIZE);
+        // video header (20 bytes used, 12 bytes reserved/padding = 32 bytes)
+        out.extend_from_slice(&self.video.sh_width.to_le_bytes());
+        out.extend_from_slice(&self.video.sh_height.to_le_bytes());
+        out.extend_from_slice(&self.video.sh_base.to_le_bytes());
+        out.extend_from_slice(&self.video.sh_offset.to_le_bytes());
+        out.extend_from_slice(&self.video.frame.to_le_bytes());
+        out.extend_from_slice(&[0u8; 12]); // reserved
+        // cpu state (128 bytes)
         out.extend_from_slice(&self.cpu.pc.to_le_bytes());
-        for i in 1..32 {
-            out.extend_from_slice(&self.cpu.regs[i].to_le_bytes());
-        }
+        for i in 1..32 { out.extend_from_slice(&self.cpu.regs[i].to_le_bytes()); }
+        // ram
         out.extend_from_slice(&self.cpu.ram);
-        out.extend_from_slice(&self.framebuffer);
         out
     }
 
     fn import_state(&mut self, data: &[u8]) -> Result<(), String> {
-        let expected = 128 + RAM_SIZE + FB_SIZE;
-        if data.len() != expected {
-            return Err(format!("bad size {} (want {})", data.len(), expected));
-        }
-        self.cpu.pc = u32::from_le_bytes(data[0..4].try_into().unwrap());
-        self.cpu.regs[0] = 0;
-        for i in 1..32usize {
-            let o = i * 4;
-            self.cpu.regs[i] = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
-        }
-        let ram_end = 128 + RAM_SIZE;
-        self.cpu.ram.copy_from_slice(&data[128..ram_end]);
-        self.framebuffer
-            .copy_from_slice(&data[ram_end..ram_end + FB_SIZE]);
+        Self::decode_state(&mut self.cpu, &mut self.video, data)?;
         let saved = self.export_state();
-        spawn_local(async move {
-            let _ = opfs_write(&saved).await;
-        });
+        spawn_local(async move { let _ = opfs_write(&saved).await; });
         Ok(())
     }
 
     fn reset_state(&mut self) {
-        self.cpu = RiscVCpu::new();
-        self.framebuffer = vec![0u8; FB_SIZE];
-        self.uart = Uart::new();
+        self.cpu   = RiscVCpu::new();
+        self.video = VideoRegs::new();
+        self.uart  = Uart::new();
         let data = self.export_state();
-        spawn_local(async move {
-            let _ = opfs_write(&data).await;
-        });
+        spawn_local(async move { let _ = opfs_write(&data).await; });
     }
 }
 
@@ -596,8 +704,8 @@ fn setup_app(
     let canvas = document
         .create_element("canvas")?
         .dyn_into::<HtmlCanvasElement>()?;
-    canvas.set_width(WIDTH);
-    canvas.set_height(HEIGHT);
+    canvas.set_width(VID_DEFAULT_WIDTH);
+    canvas.set_height(VID_DEFAULT_HEIGHT);
     canvas.set_id("pixel-canvas");
     let ctx = canvas
         .get_context("2d")?
