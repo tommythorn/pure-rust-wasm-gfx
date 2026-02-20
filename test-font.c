@@ -7,27 +7,37 @@ void _start(void) __attribute__((section(".text.start")));
 /* VIDREG[0]=width  VIDREG[1]=height  VIDREG[2]=base
    VIDREG[3]=offset VIDREG[4]=frame (r/o vsync counter) */
 
-#define VID_W   640
-#define VID_H   480
+enum vid_regs {
+  vid_width,
+  vid_height,
+  vid_base,
+  vid_offset,
+  vid_frameno
+};
+
+#define VID_W   400
+#define VID_H   200
 #define CHAR_W  5
 #define CHAR_H  8
-#define COLS    (VID_W / CHAR_W)   /* 128 */
+#define COLS    (VID_W / CHAR_W)
 #define ROWS    (VID_H / CHAR_H)   /* 60  */
 #define FB_SIZE (VID_W * VID_H)
 
-static char uart_read() {
+static char uart_getc() {
   int key;
   while ((key = *UARTR) & 0x80000000)
     ;
   return key;
 }
 
-static void uart_write(char x) {
+static void uart_putc(char x) {
   *UARTX = x;
 }
 
-static unsigned char fontdata[CHAR_H*(128-33)] = {
-    /* 8x5 font data for '!'..'~' */
+static unsigned char spleentt[CHAR_H*(128-32)] = {
+    /* 8x5 font data for ' '..'~' */
+    /* 0x20 '0' */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     /* 0x21 '!' */
     0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04, 0x00,
     /* 0x22 '"' */
@@ -222,7 +232,7 @@ static unsigned char fontdata[CHAR_H*(128-33)] = {
    ring buffer.  All character writes are adjusted by this value so that
    logical row 0 always maps to whatever the current top of the display is. */
 static unsigned scroll_top = 0;
-static unsigned cursor_x, cursor_y;
+static unsigned cursor_x, cursor_y, cursor_fg, cursor_bg;
 
 /* Physical framebuffer address for pixel column x in scan-line row scan_row,
    where scan_row is an absolute pixel row (not a character row). */
@@ -247,38 +257,46 @@ static void scroll_up(void) {
         FB[(start + i) % FB_SIZE] = 0;
 }
 
-static void render_char(char c, unsigned char fg, unsigned char bg) {
-    uart_write(c);
+static void vid_render_char(int x, int y, char c) {
+    for (int i = 0; i < CHAR_H; i++) {
+	unsigned char m = spleentt[(c - ' ') * CHAR_H + i];
+	unsigned scan_row = y * CHAR_H + i;
+	unsigned base_col = x * CHAR_W;
+	for (int j = 0; j < CHAR_W; j++)
+	    FB[phys(scan_row, base_col + j)] = (m & (1 << j)) ? cursor_fg : cursor_bg;
+    }
+}
 
-    if (c == '\n') {
+static void console_putc(char c) {
+    uart_putc(c);
+
+    if (' ' <= c && c < 127) {
+        vid_render_char(cursor_x, cursor_y, c);
+        cursor_x++;
+        if (cursor_x == COLS) {
+            cursor_x = 0;
+            cursor_y++;
+        }
+    } else if (c == '\n') {
         cursor_x = 0;
         cursor_y++;
-    } else if ('!' <= c && c < 127) {
-        for (int i = 0; i < CHAR_H; i++) {
-            unsigned char m = fontdata[(c - '!') * CHAR_H + i];
-            unsigned scan_row = cursor_y * CHAR_H + i;
-            unsigned base_col = cursor_x * CHAR_W;
-            for (int j = 0; j < CHAR_W; j++)
-                FB[phys(scan_row, base_col + j)] = (m & (1 << j)) ? fg : bg;
+    } else if (c == 8) {
+	if (!(cursor_x == 0 && cursor_y == 0)) {
+	    cursor_x--;
+	    if (cursor_x == 0) {
+		cursor_x = COLS - 1;
+		cursor_y--;
+	    }
+	    vid_render_char(cursor_x, cursor_y, ' ');
         }
-        cursor_x++;
-        if (cursor_x == COLS) {
-            cursor_x = 0;
-            cursor_y++;
-        }
-    } else if (c == ' ') {
-        /* Render space as blank glyph */
-        for (int i = 0; i < CHAR_H; i++) {
-            unsigned scan_row = cursor_y * CHAR_H + i;
-            unsigned base_col = cursor_x * CHAR_W;
-            for (int j = 0; j < CHAR_W; j++)
-                FB[phys(scan_row, base_col + j)] = bg;
-        }
-        cursor_x++;
-        if (cursor_x == COLS) {
-            cursor_x = 0;
-            cursor_y++;
-        }
+    } else {
+	static char hex[16] = "0123456789abcdef";
+	console_putc('\\');
+	console_putc('x');
+	console_putc(hex[(c >> 12) & 15]);
+	console_putc(hex[(c >> 8) & 15]);
+	console_putc(hex[(c >> 4) & 15]);
+	console_putc(hex[(c >> 0) & 15]);
     }
 
     if (cursor_y == ROWS) {
@@ -287,15 +305,21 @@ static void render_char(char c, unsigned char fg, unsigned char bg) {
     }
 }
 
-static void render_str(char *s, unsigned char fg, unsigned char bg) {
+static void console_puts(char *s) {
     while (*s)
-        render_char(*s++, fg, bg);
+        console_putc(*s++);
 }
 
 void _start() {
     /* Point the display at our framebuffer (2 MiB past code base). */
-    VIDREG[2] = (unsigned int)FB;
-    render_str("Welcome to RV32IM on WASM\n\nPlease type something: ", 255, 0);
+    VIDREG[vid_base] = (unsigned int)FB;
+    VIDREG[vid_width] = VID_W;
+    VIDREG[vid_height] = VID_H;
+
+    cursor_fg = 255;
+    cursor_bg = 128;
+
+    console_puts("Welcome to RV32IM on WASM demo ver 2\n\nPlease type something: ");
     for (;;)
-        render_char(uart_read(), 255, 0);
+        console_putc(uart_getc());
 }
