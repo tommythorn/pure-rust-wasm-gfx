@@ -510,9 +510,14 @@ fn chunks(data: &[u8]) -> Option<ChunkIter<'_>> {
     if &data[0..8] != STATE_MAGIC { return None; }
     let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
     if version != STATE_VERSION {
-        web_sys::console::warn_1(
-            &format!("state version {} != expected {}", version, STATE_VERSION).into()
+        let msg = format!(
+            "Cannot load state: file version {} is not compatible with emulator version {}.\n\
+             Please reset or load a compatible file.",
+            version, STATE_VERSION
         );
+        if let Some(win) = web_sys::window() {
+            let _ = win.alert_with_message(&msg);
+        }
         return None;
     }
     Some(ChunkIter { data: &data[12..] })
@@ -637,7 +642,7 @@ impl App {
     fn update(&mut self, now: f64) -> Result<(), JsValue> {
         const BATCH: u32 = 10_000;
         const RENDER_INTVL: f64 = 1000.0 / 60.0;
-        const SAVE_INTVL: f64 = 1000.0;
+        const SAVE_INTVL: f64 = 10_000.0;
 
         for _ in 0..BATCH {
             self.cpu.step(&mut self.uart, &mut self.video);
@@ -1016,13 +1021,11 @@ async fn opfs_dir() -> Result<JsValue, JsValue> {
     let window: JsValue = web_sys::window().unwrap().into();
     let navigator = Reflect::get(&window, &"navigator".into())?;
     let storage   = Reflect::get(&navigator, &"storage".into())?;
-    web_sys::console::log_1(&"[rv32] calling getDirectory".into());
     let get_dir = Reflect::get(&storage, &"getDirectory".into())?
         .dyn_into::<js_sys::Function>()?;
     let dir = JsFuture::from(
         get_dir.call0(&storage)?.dyn_into::<js_sys::Promise>()?,
     ).await?;
-    web_sys::console::log_1(&"[rv32] getDirectory ok".into());
     Ok(dir)
 }
 
