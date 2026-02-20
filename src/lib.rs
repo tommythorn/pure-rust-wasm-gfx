@@ -1259,5 +1259,3 @@ async fn opfs_read() -> Result<Option<Vec<u8>>, JsValue> {
 
     Ok(Some(js_sys::Uint8Array::new(&ab.dyn_into::<js_sys::ArrayBuffer>()?.into()).to_vec()))
 }
-
-

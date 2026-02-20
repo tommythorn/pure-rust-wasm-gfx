@@ -1,4 +1,5 @@
 void _start(void) __attribute__((section(".text.start")));
+static void vid_invert_char(int x, int y);
 static void console_putint(int x);
 
 #define FB     ((volatile unsigned char*)0x20200000)
@@ -8,14 +9,6 @@ static void console_putint(int x);
 /* VIDREG[0]=width  VIDREG[1]=height  VIDREG[2]=base
    VIDREG[3]=offset VIDREG[4]=frame (r/o vsync counter) */
 
-enum vid_regs {
-  vid_width,
-  vid_height,
-  vid_base,
-  vid_offset,
-  vid_frameno
-};
-
 #define VID_W   400
 #define VID_H   200
 #define CHAR_W  5
@@ -24,11 +17,40 @@ enum vid_regs {
 #define ROWS    (VID_H / CHAR_H)   /* 60  */
 #define FB_SIZE (VID_W * VID_H)
 
+enum vid_regs {
+  vid_width,
+  vid_height,
+  vid_base,
+  vid_offset,
+  vid_frameno
+};
+
+/* scroll_top mirrors VIDREG[vid_offset]: byte offset of the top-left pixel in the
+   ring buffer.  All character writes are adjusted by this value so that
+   logical row 0 always maps to whatever the current top of the display is. */
+static unsigned scroll_top = 0;
+static unsigned cursor_x, cursor_y, cursor_fg, cursor_bg;
+
 static char uart_getc() {
-  int key;
-  while ((key = *UARTR) & 0x80000000)
-    ;
-  return key;
+    int inverted_cursor = 0;
+    int key;
+    const int FPS = 60; // XXX is this really always the case?
+    const int CURSOR_HZ = 2; // Following vt102
+    const int DELTA = FPS/CURSOR_HZ/2;
+    int f_flip = VIDREG[vid_frameno] + DELTA;
+    while ((key = *UARTR) & 0x80000000) {
+	int f = VIDREG[vid_frameno];
+	if (f == f_flip) {
+	    f_flip = f + DELTA;
+	    vid_invert_char(cursor_x, cursor_y);
+	    inverted_cursor ^= 1;
+	}
+    }
+
+    if (inverted_cursor)
+	vid_invert_char(cursor_x, cursor_y);
+
+    return key;
 }
 
 static void uart_putc(char x) {
@@ -229,11 +251,6 @@ static unsigned char spleentt[CHAR_H*(128-32)] = {
     0x00, 0x00, 0x00, 0x0a, 0x05, 0x00, 0x00, 0x00,
 };
 
-/* scroll_top mirrors VIDREG[vid_offset]: byte offset of the top-left pixel in the
-   ring buffer.  All character writes are adjusted by this value so that
-   logical row 0 always maps to whatever the current top of the display is. */
-static unsigned scroll_top = 0;
-static unsigned cursor_x, cursor_y, cursor_fg, cursor_bg;
 
 /* Physical framebuffer address for pixel column x in scan-line row scan_row,
    where scan_row is an absolute pixel row (not a character row). */
@@ -278,6 +295,15 @@ static void vid_render_char(int x, int y, char c) {
     }
 }
 
+static void vid_invert_char(int x, int y) {
+    for (int i = 0; i < CHAR_H; i++) {
+	unsigned scan_row = y * CHAR_H + i;
+	unsigned base_col = x * CHAR_W;
+	for (int j = 0; j < CHAR_W; j++)
+	    FB[phys(scan_row, base_col + j)] ^= 255;
+    }
+}
+
 static void console_putc(char c) {
     //    uart_putc(c);
     if (' ' <= c && c < 127) {
@@ -292,11 +318,11 @@ static void console_putc(char c) {
         cursor_y++;
     } else if (c == 8) {
 	if (!(cursor_x == 0 && cursor_y == 0)) {
-	    cursor_x--;
 	    if (cursor_x == 0) {
 		cursor_x = COLS - 1;
 		cursor_y--;
-	    }
+	    } else
+		cursor_x--;
 	    vid_render_char(cursor_x, cursor_y, ' ');
         }
     } else if (c == '#') {
