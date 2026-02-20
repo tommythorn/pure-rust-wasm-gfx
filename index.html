@@ -7,8 +7,9 @@
 </head>
 <body>
     <script type="module">
-        import init from './pkg/pure_rust_wasm_gfx.js';
-        async function r() {await init();} r();
+        import init, { run } from './pkg/pure_rust_wasm_gfx.js';
+        await init();
+        await run();
     </script>
 </body>
 </html>

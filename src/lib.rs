@@ -480,7 +480,59 @@ fn sign_ext(v: u32, bits: u32) -> u32 {
     (((v << shift) as i32) >> shift) as u32
 }
 
-// ── App ───────────────────────────────────────────────────────────────────────
+// ── State file format ─────────────────────────────────────────────────────────
+//
+// Byte layout:
+//   [0..8)   magic   "RV32SAVE"
+//   [8..12)  version u32 le  (current: 1)
+//   [12..)   chunks, each:
+//              [0..4)  tag    4 ASCII bytes e.g. b"CPU " b"RAM " b"VID "
+//              [4..8)  length u32 le  (bytes of payload that follow)
+//              [8..)   payload
+//
+// Unknown chunks are skipped on load, so old saves load on newer code
+// (missing chunks get default values) and new saves load on older code.
+// Bump STATE_VERSION when a chunk's payload layout changes incompatibly.
+
+const STATE_MAGIC:   &[u8; 8] = b"RV32SAVE";
+const STATE_VERSION: u32       = 1;
+
+fn chunk_write(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// Iterates chunks in a validated state blob.  Returns `None` if the header
+/// is missing or the magic/version don't match.
+fn chunks(data: &[u8]) -> Option<ChunkIter<'_>> {
+    if data.len() < 12 { return None; }
+    if &data[0..8] != STATE_MAGIC { return None; }
+    let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    if version != STATE_VERSION {
+        web_sys::console::warn_1(
+            &format!("state version {} != expected {}", version, STATE_VERSION).into()
+        );
+        return None;
+    }
+    Some(ChunkIter { data: &data[12..] })
+}
+
+struct ChunkIter<'a> { data: &'a [u8] }
+
+impl<'a> Iterator for ChunkIter<'a> {
+    type Item = (&'a [u8; 4], &'a [u8]);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.data.len() < 8 { return None; }
+        let tag: &[u8; 4] = self.data[0..4].try_into().unwrap();
+        let len = u32::from_le_bytes(self.data[4..8].try_into().unwrap()) as usize;
+        if self.data.len() < 8 + len { return None; }
+        let payload = &self.data[8..8 + len];
+        self.data = &self.data[8 + len..];
+        Some((tag, payload))
+    }
+}
+
 
 struct App {
     ctx: CanvasRenderingContext2d,
@@ -513,29 +565,60 @@ impl App {
         }
     }
 
-    // State layout: [sh_width(4)][sh_height(4)][sh_base(4)][sh_offset(4)][frame(4)][_pad(12)]
-    //               [pc(4)][x1..x31(4*31)] = 20+12+128 = 160 bytes header, then RAM_SIZE bytes
     fn decode_state(cpu: &mut RiscVCpu, video: &mut VideoRegs, data: &[u8]) -> Result<(), String> {
-        let expected = 160 + RAM_SIZE;
-        if data.len() != expected {
-            return Err(format!("bad size {} (want {})", data.len(), expected));
+        let iter = chunks(data).ok_or_else(|| "unrecognised state format".to_string())?;
+        for (tag, payload) in iter {
+            let u32le = |o: usize| u32::from_le_bytes(payload[o..o+4].try_into().unwrap());
+            match tag {
+                b"CPU " => {
+                    if payload.len() < 128 { continue; }
+                    cpu.pc = u32le(0);
+                    cpu.regs[0] = 0;
+                    for i in 1..32usize { cpu.regs[i] = u32le(i * 4); }
+                }
+                b"RAM " => {
+                    if payload.len() != RAM_SIZE { continue; }
+                    cpu.ram.copy_from_slice(payload);
+                }
+                b"VID " => {
+                    if payload.len() < 20 { continue; }
+                    video.sh_width  = u32le(0).max(1);
+                    video.sh_height = u32le(4).max(1);
+                    video.sh_base   = u32le(8);
+                    video.sh_offset = u32le(12);
+                    video.frame     = u32le(16);
+                    video.width  = video.sh_width;
+                    video.height = video.sh_height;
+                    video.base   = video.sh_base;
+                    video.offset = video.sh_offset;
+                }
+                _ => {} // unknown chunk — skip
+            }
         }
-        let w = |o: usize| u32::from_le_bytes(data[o..o+4].try_into().unwrap());
-        video.sh_width  = w(0).max(1);
-        video.sh_height = w(4).max(1);
-        video.sh_base   = w(8);
-        video.sh_offset = w(12);
-        video.frame     = w(16);
-        // live values start latched to shadow so first frame is correct
-        video.width  = video.sh_width;
-        video.height = video.sh_height;
-        video.base   = video.sh_base;
-        video.offset = video.sh_offset;
-        cpu.pc = w(32); // 32 = after 20 bytes used + 12 pad
-        cpu.regs[0] = 0;
-        for i in 1..32usize { cpu.regs[i] = w(32 + i * 4); }
-        cpu.ram.copy_from_slice(&data[160..160 + RAM_SIZE]);
         Ok(())
+    }
+
+    fn export_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + 3 * 8 + 128 + 20 + RAM_SIZE);
+        // header
+        out.extend_from_slice(STATE_MAGIC);
+        out.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        // CPU chunk: [pc(4)][x0..x31(128)] — x0 always 0
+        let mut cpu_payload = Vec::with_capacity(128);
+        cpu_payload.extend_from_slice(&self.cpu.pc.to_le_bytes());
+        for i in 1..32 { cpu_payload.extend_from_slice(&self.cpu.regs[i].to_le_bytes()); }
+        chunk_write(&mut out, b"CPU ", &cpu_payload);
+        // VID chunk: [sh_width(4)][sh_height(4)][sh_base(4)][sh_offset(4)][frame(4)]
+        let mut vid_payload = Vec::with_capacity(20);
+        vid_payload.extend_from_slice(&self.video.sh_width.to_le_bytes());
+        vid_payload.extend_from_slice(&self.video.sh_height.to_le_bytes());
+        vid_payload.extend_from_slice(&self.video.sh_base.to_le_bytes());
+        vid_payload.extend_from_slice(&self.video.sh_offset.to_le_bytes());
+        vid_payload.extend_from_slice(&self.video.frame.to_le_bytes());
+        chunk_write(&mut out, b"VID ", &vid_payload);
+        // RAM chunk
+        chunk_write(&mut out, b"RAM ", &self.cpu.ram);
+        out
     }
 
     fn handle_keypress(&mut self, key: &str) {
@@ -608,23 +691,6 @@ impl App {
         Ok(())
     }
 
-    fn export_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(160 + RAM_SIZE);
-        // video header (20 bytes used, 12 bytes reserved/padding = 32 bytes)
-        out.extend_from_slice(&self.video.sh_width.to_le_bytes());
-        out.extend_from_slice(&self.video.sh_height.to_le_bytes());
-        out.extend_from_slice(&self.video.sh_base.to_le_bytes());
-        out.extend_from_slice(&self.video.sh_offset.to_le_bytes());
-        out.extend_from_slice(&self.video.frame.to_le_bytes());
-        out.extend_from_slice(&[0u8; 12]); // reserved
-        // cpu state (128 bytes)
-        out.extend_from_slice(&self.cpu.pc.to_le_bytes());
-        for i in 1..32 { out.extend_from_slice(&self.cpu.regs[i].to_le_bytes()); }
-        // ram
-        out.extend_from_slice(&self.cpu.ram);
-        out
-    }
-
     fn import_state(&mut self, data: &[u8]) -> Result<(), String> {
         Self::decode_state(&mut self.cpu, &mut self.video, data)?;
         let saved = self.export_state();
@@ -643,24 +709,23 @@ impl App {
 
 // ── entry point ───────────────────────────────────────────────────────────────
 
-#[wasm_bindgen(start)]
-pub fn main() {
+#[wasm_bindgen]
+pub async fn run() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     web_sys::console::log_1(&"[rv32] starting".into());
-    spawn_local(async {
-        web_sys::console::log_1(&"[rv32] reading OPFS state".into());
-        let initial_state = match opfs_read().await {
-            Ok(s) => { web_sys::console::log_1(&format!("[rv32] OPFS read ok, state={}", s.is_some()).into()); s }
-            Err(e) => { web_sys::console::warn_1(&format!("[rv32] OPFS read failed: {:?}", e).into()); None }
-        };
-        let window = web_sys::window().unwrap();
-        let document = window.document().unwrap();
-        web_sys::console::log_1(&"[rv32] calling setup_app".into());
-        match setup_app(&document, &window, initial_state) {
-            Ok(()) => web_sys::console::log_1(&"[rv32] setup_app ok".into()),
-            Err(e) => web_sys::console::error_1(&format!("[rv32] setup_app failed: {:?}", e).into()),
-        }
-    });
+    web_sys::console::log_1(&"[rv32] reading OPFS state".into());
+    let initial_state = match opfs_read().await {
+        Ok(s)  => { web_sys::console::log_1(&format!("[rv32] OPFS read ok, state={}", s.is_some()).into()); s }
+        Err(e) => { web_sys::console::warn_1(&format!("[rv32] OPFS read failed: {:?}", e).into()); None }
+    };
+    let window   = web_sys::window().unwrap();
+    let document = window.document().unwrap();
+    web_sys::console::log_1(&"[rv32] calling setup_app".into());
+    match setup_app(&document, &window, initial_state) {
+        Ok(()) => web_sys::console::log_1(&"[rv32] setup_app ok".into()),
+        Err(e) => web_sys::console::error_1(&format!("[rv32] setup_app failed: {:?}", e).into()),
+    }
+    Ok(())
 }
 
 // ── DOM ───────────────────────────────────────────────────────────────────────
