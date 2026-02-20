@@ -9,7 +9,7 @@
 // features = [
 //   "Document", "Element", "HtmlInputElement", "HtmlHeadElement",
 //   "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData",
-//   "Window", "Navigator", "StorageManager", "Event", "EventTarget",
+//   "Window", "Event", "EventTarget",
 //   "KeyboardEvent", "MouseEvent", "console",
 //   "HtmlButtonElement", "HtmlAnchorElement",
 //   "Blob", "BlobPropertyBag", "Url",
@@ -948,9 +948,15 @@ fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Resul
 // ── OPFS ─────────────────────────────────────────────────────────────────────
 
 async fn opfs_dir() -> Result<JsValue, JsValue> {
-    let storage = web_sys::window().unwrap().navigator().storage();
+    let window: JsValue = web_sys::window().unwrap().into();
+    let navigator = Reflect::get(&window, &"navigator".into())?;
+    let storage   = Reflect::get(&navigator, &"storage".into())?;
     web_sys::console::log_1(&"[rv32] calling getDirectory".into());
-    let dir = JsFuture::from(storage.get_directory()).await?;
+    let get_dir = Reflect::get(&storage, &"getDirectory".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let dir = JsFuture::from(
+        get_dir.call0(&storage)?.dyn_into::<js_sys::Promise>()?,
+    ).await?;
     web_sys::console::log_1(&"[rv32] getDirectory ok".into());
     Ok(dir)
 }
