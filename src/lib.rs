@@ -482,16 +482,14 @@ fn sign_ext(v: u32, bits: u32) -> u32 {
 
 // ── State file format ─────────────────────────────────────────────────────────
 //
-// Byte layout:
-//   [0..8)   magic   "RV32SAVE"
-//   [8..12)  version u32 le  (current: 1)
-//   [12..)   chunks, each:
-//              [0..4)  tag    4 ASCII bytes e.g. b"CPU " b"RAM " b"VID "
-//              [4..8)  length u32 le  (bytes of payload that follow)
-//              [8..)   payload
+// Pure TLV — every field is a chunk:
+//   [0..4)  tag     4 ASCII bytes
+//   [4..8)  length  u32 le
+//   [8..)   payload (length bytes)
 //
-// Unknown chunks are skipped on load, so old saves load on newer code
-// (missing chunks get default values) and new saves load on older code.
+// The first chunk MUST be "MAGC" with payload "RV32SAVE" + version(u32 le).
+// Remaining chunks (CPU, VID, RAM, ...) may appear in any order.
+// Unknown chunks are skipped, so the format is forward/backward compatible.
 // Bump STATE_VERSION when a chunk's payload layout changes incompatibly.
 
 const STATE_MAGIC:   &[u8; 8] = b"RV32SAVE";
@@ -503,24 +501,32 @@ fn chunk_write(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// Iterates chunks in a validated state blob.  Returns `None` if the header
-/// is missing or the magic/version don't match.
+/// Validates the leading MAGC chunk and returns an iterator over the rest.
+/// Returns None if the file is empty, the first chunk isn't MAGC, the magic
+/// bytes don't match, or the version is wrong.
 fn chunks(data: &[u8]) -> Option<ChunkIter<'_>> {
-    if data.len() < 12 { return None; }
-    if &data[0..8] != STATE_MAGIC { return None; }
-    let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    if version != STATE_VERSION {
-        let msg = format!(
-            "Cannot load state: file version {} is not compatible with emulator version {}.\n\
-             Please reset or load a compatible file.",
-            version, STATE_VERSION
-        );
-        if let Some(win) = web_sys::window() {
-            let _ = win.alert_with_message(&msg);
+    let mut iter = ChunkIter { data };
+    match iter.next() {
+        Some((b"MAGC", payload)) if payload.len() >= 12 => {
+            if &payload[0..8] != STATE_MAGIC {
+                return None;
+            }
+            let version = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+            if version != STATE_VERSION {
+                let msg = format!(
+                    "Cannot load state: file version {} is not compatible with emulator version {}.\n\
+                     Please reset or load a compatible file.",
+                    version, STATE_VERSION
+                );
+                if let Some(win) = web_sys::window() {
+                    let _ = win.alert_with_message(&msg);
+                }
+                return None;
+            }
+            Some(iter)
         }
-        return None;
+        _ => None,
     }
-    Some(ChunkIter { data: &data[12..] })
 }
 
 struct ChunkIter<'a> { data: &'a [u8] }
@@ -604,10 +610,12 @@ impl App {
     }
 
     fn export_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + 3 * 8 + 128 + 20 + RAM_SIZE);
-        // header
-        out.extend_from_slice(STATE_MAGIC);
-        out.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        let mut out = Vec::with_capacity(4 * 8 + 12 + 128 + 20 + RAM_SIZE);
+        // MAGC chunk — must be first
+        let mut magc = Vec::with_capacity(12);
+        magc.extend_from_slice(STATE_MAGIC);
+        magc.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        chunk_write(&mut out, b"MAGC", &magc);
         // CPU chunk: [pc(4)][x0..x31(128)] — x0 always 0
         let mut cpu_payload = Vec::with_capacity(128);
         cpu_payload.extend_from_slice(&self.cpu.pc.to_le_bytes());

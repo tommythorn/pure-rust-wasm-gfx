@@ -4,16 +4,14 @@ gen-state.py  [output.riscv [code.bin]]
 
 Generates a valid RV32SAVE chunk-format state file.
 
+File format: pure TLV — every field is a chunk:
+  tag(4) + length(u32le) + payload(length bytes)
+First chunk must be MAGC: payload = "RV32SAVE" + version(u32le).
+
 Without code.bin: produces a blank state (zeroed RAM, all defaults).
 With    code.bin: injects the binary at offset 0 of the RAM chunk
                   (i.e. at 0x20000000), with SP = 0x20200000 and
                   VID_BASE = 0x20200000.
-
-Chunk format:
-  header:  "RV32SAVE" + version(u32le)
-  CPU :    pc(u32le) + x1..x31(u32le each)   = 128 bytes
-  VID :    sh_width sh_height sh_base sh_offset frame  (5 × u32le) = 20 bytes
-  RAM :    4 MiB flat
 """
 
 import struct, sys
@@ -42,9 +40,9 @@ def make_state(code: bytes | None) -> bytes:
     cpu_payload = u32(RAM_BASE) + b"".join(u32(regs[i]) for i in range(1, 32))
 
     # VID: 640×480, base=FB_BASE, offset=0, frame=0
-    vid_payload = (u32(VID_W) + u32(VID_H) + u32(FB_BASE) + u32(0) + u32(0))
+    vid_payload = u32(VID_W) + u32(VID_H) + u32(FB_BASE) + u32(0) + u32(0)
 
-    out  = MAGIC + u32(VERSION)
+    out  = chunk(b"MAGC", MAGIC + u32(VERSION))  # must be first
     out += chunk(b"CPU ", cpu_payload)
     out += chunk(b"VID ", vid_payload)
     out += chunk(b"RAM ", bytes(ram))
