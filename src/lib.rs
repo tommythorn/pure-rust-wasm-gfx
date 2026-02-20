@@ -22,7 +22,7 @@ use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{
     Blob, BlobPropertyBag, CanvasRenderingContext2d, Document, FileReader, HtmlAnchorElement,
     HtmlButtonElement, HtmlCanvasElement, HtmlInputElement, ImageData, KeyboardEvent,
@@ -702,7 +702,7 @@ impl App {
 
         if now - self.last_save >= SAVE_INTVL {
             let data = self.export_state();
-            spawn_local(async move { let _ = opfs_write(&data).await; });
+            let _ = future_to_promise(async move { opfs_write(&data).await.map(|_| JsValue::UNDEFINED) });
             self.last_save = now;
         }
         Ok(())
@@ -711,7 +711,7 @@ impl App {
     fn import_state(&mut self, data: &[u8]) -> Result<(), String> {
         Self::decode_state(&mut self.cpu, &mut self.video, data)?;
         let saved = self.export_state();
-        spawn_local(async move { let _ = opfs_write(&saved).await; });
+        let _ = future_to_promise(async move { opfs_write(&saved).await.map(|_| JsValue::UNDEFINED) });
         Ok(())
     }
 
@@ -720,7 +720,7 @@ impl App {
         self.video = VideoRegs::new();
         self.uart  = Uart::new();
         let data = self.export_state();
-        spawn_local(async move { let _ = opfs_write(&data).await; });
+        let _ = future_to_promise(async move { opfs_write(&data).await.map(|_| JsValue::UNDEFINED) });
     }
 }
 
