@@ -52,7 +52,7 @@ static int console_getchar(void) {
     const int FPS = 60; // XXX is this really always the case?
     const int CURSOR_HZ = 2; // Following vt102
     const int DELTA = FPS/CURSOR_HZ/2;
-    int f_flip = VIDREG[vid_frameno] + DELTA;
+    int f_flip = VIDREG[vid_frameno];
     while ((key = *UARTR) & 0x80000000) {
 	int f = VIDREG[vid_frameno];
 	if (f == f_flip) {
