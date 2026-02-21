@@ -29,6 +29,8 @@ use web_sys::{
     ProgressEvent, Url,
 };
 
+mod demo;
+
 const OPFS_FILENAME: &str = "state.riscv";
 
 const RAM_BASE: u32 = 0x2000_0000;  // 512 MiB — below this is framebuffer space
@@ -188,6 +190,17 @@ struct RiscVCpu {
 }
 
 impl RiscVCpu {
+    pub fn load_demo(&mut self) {
+	for (a, &w) in demo::DEMO.iter().enumerate() {
+	    self.ram[a*4] = w as u8;
+	    self.ram[a*4+1] = (w >> 8) as u8;
+	    self.ram[a*4+2] = (w >> 16) as u8;
+	    self.ram[a*4+3] = (w >> 24) as u8;
+	}
+	self.pc = 0x2000_0000;
+	self.regs[2] = 0x2020_0000; // Initial SP
+    }
+
     fn new() -> Self {
         Self {
             regs: [0u32; 32],
@@ -595,7 +608,9 @@ impl App {
         let mut video = VideoRegs::new();
         if let Some(data) = initial_state {
             let _ = Self::decode_state(&mut cpu, &mut video, &data);
-        }
+        } else {
+	    cpu.load_demo();
+	}
         let rgba_len = (video.width * video.height) as usize * 4;
         Self {
             ctx,
@@ -691,7 +706,7 @@ impl App {
     }
 
     fn update(&mut self, now: f64) -> Result<(), JsValue> {
-        const BATCH: u32 = 10_000;
+        const BATCH: u32 = 1000_000;
         const RENDER_INTVL: f64 = 1000.0 / 60.0;
         const SAVE_INTVL: f64 = 10_000.0;
 
@@ -763,6 +778,7 @@ impl App {
         self.video = VideoRegs::new();
         self.uart  = Uart::new();
         let data = self.export_state();
+	self.cpu.load_demo();
         let _ = future_to_promise(async move { opfs_write(&data).await.map(|_| JsValue::UNDEFINED) });
     }
 }
