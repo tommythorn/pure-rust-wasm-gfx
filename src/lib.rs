@@ -33,16 +33,16 @@ mod demo;
 
 const OPFS_FILENAME: &str = "state.riscv";
 
-const RAM_BASE: u32 = 0x2000_0000;  // 512 MiB — below this is framebuffer space
+const RAM_BASE: u32 = 0x2000_0000; // 512 MiB — below this is framebuffer space
 const RAM_SIZE: usize = 4 * 1024 * 1024;
-const VID_BASE_ADDR: u32 = 0x1000_0000;  // video control registers
+const VID_BASE_ADDR: u32 = 0x1000_0000; // video control registers
 const UART_BASE: u32 = 0x1010_0000;
 const UART_RXDATA: u32 = 0x04;
 
 // Default video geometry
-const VID_DEFAULT_WIDTH:  u32 = 640;
+const VID_DEFAULT_WIDTH: u32 = 640;
 const VID_DEFAULT_HEIGHT: u32 = 480;
-const VID_DEFAULT_BASE:   u32 = RAM_BASE;
+const VID_DEFAULT_BASE: u32 = RAM_BASE;
 
 // ── UART ─────────────────────────────────────────────────────────────────────
 
@@ -117,45 +117,41 @@ impl Uart {
 
 struct VideoRegs {
     // live values — used by the renderer
-    width:  u32,
+    width: u32,
     height: u32,
-    base:   u32,
+    base: u32,
     offset: u32,
-    frame:  u32,
+    frame: u32,
     // shadow values — written by the CPU
-    sh_width:  u32,
+    sh_width: u32,
     sh_height: u32,
-    sh_base:   u32,
+    sh_base: u32,
     sh_offset: u32,
 }
 
 impl VideoRegs {
     fn new() -> Self {
         Self {
-            width:  VID_DEFAULT_WIDTH,
+            width: VID_DEFAULT_WIDTH,
             height: VID_DEFAULT_HEIGHT,
-            base:   VID_DEFAULT_BASE,
+            base: VID_DEFAULT_BASE,
             offset: 0,
-            frame:  0,
-            sh_width:  VID_DEFAULT_WIDTH,
+            frame: 0,
+            sh_width: VID_DEFAULT_WIDTH,
             sh_height: VID_DEFAULT_HEIGHT,
-            sh_base:   VID_DEFAULT_BASE,
+            sh_base: VID_DEFAULT_BASE,
             sh_offset: 0,
         }
     }
 
-    fn total(&self) -> usize {
-        (self.width * self.height) as usize
-    }
-
     // Called by the renderer at the top of every frame.
     fn latch_and_tick(&mut self) {
-        self.width  = self.sh_width;
+        self.width = self.sh_width;
         self.height = self.sh_height;
-        self.base   = self.sh_base;
-        let total   = self.sh_width * self.sh_height;
+        self.base = self.sh_base;
+        let total = self.sh_width * self.sh_height;
         self.offset = if total > 0 { self.sh_offset % total } else { 0 };
-        self.frame  = self.frame.wrapping_add(1);
+        self.frame = self.frame.wrapping_add(1);
     }
 
     fn read_reg(&self, off: u32) -> u32 {
@@ -165,15 +161,15 @@ impl VideoRegs {
             0x08 => self.sh_base,
             0x0C => self.sh_offset,
             0x10 => self.frame,
-            _    => 255,
+            _ => 255,
         }
     }
 
     fn write_reg(&mut self, off: u32, v: u32) {
         match off {
-            0x00 => self.sh_width  = v.max(1),
+            0x00 => self.sh_width = v.max(1),
             0x04 => self.sh_height = v.max(1),
-            0x08 => self.sh_base   = v,
+            0x08 => self.sh_base = v,
             0x0C => self.sh_offset = v,
             0x10 => {} // FRAME is read-only
             _ => {}
@@ -191,14 +187,14 @@ struct RiscVCpu {
 
 impl RiscVCpu {
     pub fn load_demo(&mut self) {
-	for (a, &w) in demo::DEMO.iter().enumerate() {
-	    self.ram[a*4] = w as u8;
-	    self.ram[a*4+1] = (w >> 8) as u8;
-	    self.ram[a*4+2] = (w >> 16) as u8;
-	    self.ram[a*4+3] = (w >> 24) as u8;
-	}
-	self.pc = 0x2000_0000;
-	self.regs[2] = 0x2020_0000; // Initial SP
+        for (a, &w) in demo::DEMO.iter().enumerate() {
+            self.ram[a * 4] = w as u8;
+            self.ram[a * 4 + 1] = (w >> 8) as u8;
+            self.ram[a * 4 + 2] = (w >> 16) as u8;
+            self.ram[a * 4 + 3] = (w >> 24) as u8;
+        }
+        self.pc = 0x2000_0000;
+        self.regs[2] = 0x2020_0000; // Initial SP
     }
 
     fn new() -> Self {
@@ -219,10 +215,10 @@ impl RiscVCpu {
     }
 
     fn rb(&self, addr: u32, uart: &mut Uart, video: &mut VideoRegs) -> u8 {
-        if addr >= UART_BASE && addr < UART_BASE + 0x10 {
+        if (UART_BASE..UART_BASE + 0x10).contains(&addr) {
             return (uart.read_reg(addr - UART_BASE) & 0xFF) as u8;
         }
-        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x14 {
+        if (VID_BASE_ADDR..VID_BASE_ADDR + 0x14).contains(&addr) {
             return (video.read_reg(addr - VID_BASE_ADDR) & 0xFF) as u8;
         }
         if let Some(o) = Self::ram_off(addr) {
@@ -232,10 +228,10 @@ impl RiscVCpu {
     }
 
     fn rw(&self, addr: u32, uart: &mut Uart, video: &mut VideoRegs) -> u32 {
-        if addr >= UART_BASE && addr < UART_BASE + 0x10 {
+        if (UART_BASE..UART_BASE + 0x10).contains(&addr) {
             return uart.read_reg(addr - UART_BASE);
         }
-        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x14 {
+        if (VID_BASE_ADDR..VID_BASE_ADDR + 0x14).contains(&addr) {
             return video.read_reg(addr - VID_BASE_ADDR);
         }
         if let Some(o) = Self::ram_off(addr) {
@@ -249,11 +245,11 @@ impl RiscVCpu {
     }
 
     fn wb(&mut self, addr: u32, v: u8, uart: &mut Uart, video: &mut VideoRegs) {
-        if addr >= UART_BASE && addr < UART_BASE + 0x10 {
+        if (UART_BASE..UART_BASE + 0x10).contains(&addr) {
             uart.write_reg(addr - UART_BASE, v as u32);
             return;
         }
-        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x10 {
+        if (VID_BASE_ADDR..VID_BASE_ADDR + 0x10).contains(&addr) {
             // byte writes to video regs do a read-modify-write on the 32-bit reg
             let off = addr - VID_BASE_ADDR;
             let shift = (off & 3) * 8;
@@ -268,18 +264,18 @@ impl RiscVCpu {
     }
 
     fn ww(&mut self, addr: u32, v: u32, uart: &mut Uart, video: &mut VideoRegs) {
-        if addr >= UART_BASE && addr < UART_BASE + 0x10 {
+        if (UART_BASE..UART_BASE + 0x10).contains(&addr) {
             uart.write_reg(addr - UART_BASE, v);
             return;
         }
-        if addr >= VID_BASE_ADDR && addr < VID_BASE_ADDR + 0x10 {
+        if (VID_BASE_ADDR..VID_BASE_ADDR + 0x10).contains(&addr) {
             video.write_reg(addr - VID_BASE_ADDR, v);
             return;
         }
-        if let Some(o) = Self::ram_off(addr) {
-            if o + 3 <= RAM_SIZE {
-                self.ram[o..o + 4].copy_from_slice(&v.to_le_bytes());
-            }
+        if let Some(o) = Self::ram_off(addr)
+            && o + 3 <= RAM_SIZE
+        {
+            self.ram[o..o + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
 
@@ -516,8 +512,8 @@ fn sign_ext(v: u32, bits: u32) -> u32 {
 // Multiple instances of an addressable chunk type (e.g. two RAM  segments)
 // are distinguished solely by base_addr.
 
-const STATE_MAGIC:   &[u8; 8] = b"RV32SAVE";
-const STATE_VERSION: u32       = 2;
+const STATE_MAGIC: &[u8; 8] = b"RV32SAVE";
+const STATE_VERSION: u32 = 2;
 
 // Subheader size for addressable chunks.
 const ADDR_HDR: usize = 12;
@@ -529,9 +525,14 @@ fn chunk_write(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
 }
 
 /// Write an addressable chunk: subheader + init_data.
-fn chunk_write_addr(out: &mut Vec<u8>, tag: &[u8; 4],
-                    base_addr: u32, device_size: u32, flags: u32,
-                    init_data: &[u8]) {
+fn chunk_write_addr(
+    out: &mut Vec<u8>,
+    tag: &[u8; 4],
+    base_addr: u32,
+    device_size: u32,
+    flags: u32,
+    init_data: &[u8],
+) {
     let total = ADDR_HDR + init_data.len();
     out.extend_from_slice(tag);
     out.extend_from_slice(&(total as u32).to_le_bytes());
@@ -544,8 +545,10 @@ fn chunk_write_addr(out: &mut Vec<u8>, tag: &[u8; 4],
 /// Parse the 12-byte subheader from an addressable chunk payload.
 /// Returns (base_addr, device_size, flags, init_data) or None if too short.
 fn parse_addr_hdr(payload: &[u8]) -> Option<(u32, u32, u32, &[u8])> {
-    if payload.len() < ADDR_HDR { return None; }
-    let base  = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    if payload.len() < ADDR_HDR {
+        return None;
+    }
+    let base = u32::from_le_bytes(payload[0..4].try_into().unwrap());
     let dsize = u32::from_le_bytes(payload[4..8].try_into().unwrap());
     let flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
     Some((base, dsize, flags, &payload[ADDR_HDR..]))
@@ -556,7 +559,9 @@ fn chunks(data: &[u8]) -> Option<ChunkIter<'_>> {
     let mut iter = ChunkIter { data };
     match iter.next() {
         Some((b"MAGC", payload)) if payload.len() >= 12 => {
-            if &payload[0..8] != STATE_MAGIC { return None; }
+            if &payload[0..8] != STATE_MAGIC {
+                return None;
+            }
             let version = u32::from_le_bytes(payload[8..12].try_into().unwrap());
             if version != STATE_VERSION {
                 let msg = format!(
@@ -575,21 +580,26 @@ fn chunks(data: &[u8]) -> Option<ChunkIter<'_>> {
     }
 }
 
-struct ChunkIter<'a> { data: &'a [u8] }
+struct ChunkIter<'a> {
+    data: &'a [u8],
+}
 
 impl<'a> Iterator for ChunkIter<'a> {
     type Item = (&'a [u8; 4], &'a [u8]);
     fn next(&mut self) -> Option<Self::Item> {
-        if self.data.len() < 8 { return None; }
+        if self.data.len() < 8 {
+            return None;
+        }
         let tag: &[u8; 4] = self.data[0..4].try_into().unwrap();
         let len = u32::from_le_bytes(self.data[4..8].try_into().unwrap()) as usize;
-        if self.data.len() < 8 + len { return None; }
+        if self.data.len() < 8 + len {
+            return None;
+        }
         let payload = &self.data[8..8 + len];
         self.data = &self.data[8 + len..];
         Some((tag, payload))
     }
 }
-
 
 struct App {
     ctx: CanvasRenderingContext2d,
@@ -609,8 +619,8 @@ impl App {
         if let Some(data) = initial_state {
             let _ = Self::decode_state(&mut cpu, &mut video, &data);
         } else {
-	    cpu.load_demo();
-	}
+            cpu.load_demo();
+        }
         let rgba_len = (video.width * video.height) as usize * 4;
         Self {
             ctx,
@@ -629,36 +639,50 @@ impl App {
         for (tag, payload) in iter {
             match tag {
                 b"CPU " => {
-                    if payload.len() < 128 { continue; }
-                    let u32le = |o: usize| u32::from_le_bytes(payload[o..o+4].try_into().unwrap());
+                    if payload.len() < 128 {
+                        continue;
+                    }
+                    let u32le =
+                        |o: usize| u32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
                     cpu.pc = u32le(0);
                     cpu.regs[0] = 0;
-                    for i in 1..32usize { cpu.regs[i] = u32le(i * 4); }
+                    for i in 1..32usize {
+                        cpu.regs[i] = u32le(i * 4);
+                    }
                 }
                 b"RAM " => {
                     let Some((_base, device_size, _flags, init_data)) = parse_addr_hdr(payload)
-                        else { continue };
+                    else {
+                        continue;
+                    };
                     // Route by base_addr when multiple RAM segments are supported.
                     // For now accept only the single fixed segment.
                     let copy_len = init_data.len().min(RAM_SIZE);
                     cpu.ram[..copy_len].copy_from_slice(&init_data[..copy_len]);
                     // Zero any remainder within device_size not covered by init_data.
                     let zero_end = (device_size as usize).min(RAM_SIZE);
-                    if zero_end > copy_len { cpu.ram[copy_len..zero_end].fill(0); }
+                    if zero_end > copy_len {
+                        cpu.ram[copy_len..zero_end].fill(0);
+                    }
                 }
                 b"VID " => {
                     let Some((_base, _device_size, _flags, init_data)) = parse_addr_hdr(payload)
-                        else { continue };
-                    if init_data.len() < 20 { continue; }
-                    let u32le = |o: usize| u32::from_le_bytes(init_data[o..o+4].try_into().unwrap());
-                    video.sh_width  = u32le(0).max(1);
+                    else {
+                        continue;
+                    };
+                    if init_data.len() < 20 {
+                        continue;
+                    }
+                    let u32le =
+                        |o: usize| u32::from_le_bytes(init_data[o..o + 4].try_into().unwrap());
+                    video.sh_width = u32le(0).max(1);
                     video.sh_height = u32le(4).max(1);
-                    video.sh_base   = u32le(8);
+                    video.sh_base = u32le(8);
                     video.sh_offset = u32le(12);
-                    video.frame     = u32le(16);
-                    video.width  = video.sh_width;
+                    video.frame = u32le(16);
+                    video.width = video.sh_width;
                     video.height = video.sh_height;
-                    video.base   = video.sh_base;
+                    video.base = video.sh_base;
                     video.offset = video.sh_offset;
                 }
                 _ => {} // unknown chunk — skip
@@ -677,7 +701,9 @@ impl App {
         // CPU  — non-addressable: [pc(4)][x1..x31(4 each)]
         let mut cpu_payload = Vec::with_capacity(128);
         cpu_payload.extend_from_slice(&self.cpu.pc.to_le_bytes());
-        for i in 1..32 { cpu_payload.extend_from_slice(&self.cpu.regs[i].to_le_bytes()); }
+        for i in 1..32 {
+            cpu_payload.extend_from_slice(&self.cpu.regs[i].to_le_bytes());
+        }
         chunk_write(&mut out, b"CPU ", &cpu_payload);
         // VID  — addressable: base=VID_BASE_ADDR, device_size=MMIO window (5 regs)
         let mut vid_data = Vec::with_capacity(20);
@@ -688,25 +714,144 @@ impl App {
         vid_data.extend_from_slice(&self.video.frame.to_le_bytes());
         chunk_write_addr(&mut out, b"VID ", VID_BASE_ADDR, 5 * 4, 0, &vid_data);
         // RAM  — addressable: base=RAM_BASE, device_size=RAM_SIZE
-        chunk_write_addr(&mut out, b"RAM ", RAM_BASE, RAM_SIZE as u32, 0, &self.cpu.ram);
+        chunk_write_addr(
+            &mut out,
+            b"RAM ",
+            RAM_BASE,
+            RAM_SIZE as u32,
+            0,
+            &self.cpu.ram,
+        );
         out
     }
 
     fn handle_keypress(&mut self, key: &str) {
         match key {
-            "Enter"     => self.uart.push_char('\n'),
+            "Enter" => self.uart.push_char('\n'),
             "Backspace" => self.uart.push_char('\x08'),
-            "Tab"       => self.uart.push_char('\t'),
-            "Escape"    => self.uart.push_char('\x1b'),
+            "Tab" => self.uart.push_char('\t'),
+            "Escape" => self.uart.push_char('\x1b'),
             k if k.len() == 1 => {
-                if let Some(c) = k.chars().next() { self.uart.push_char(c); }
+                if let Some(c) = k.chars().next() {
+                    self.uart.push_char(c);
+                }
             }
             _ => {}
         }
     }
 
+    fn render_fb(&mut self) -> Result<(), JsValue> {
+        let w = self.video.width as usize;
+        let h = self.video.height as usize;
+        let total = w * h;
+        let off = self.video.offset as usize;
+
+        // YUV 4:2:0 5.6.6 requires even dimensions and a 2×2-block-aligned offset.
+        debug_assert_eq!(w & 1, 0);
+        debug_assert_eq!(h & 1, 0);
+        debug_assert_eq!(off & 1, 0);
+        debug_assert_eq!((off / w) & 1, 0);
+
+        // Translate VID_BASE to a RAM slice index once.  If the framebuffer
+        // lies outside RAM (misconfigured VID_BASE) render solid black.
+        let Some(base_off) =
+            RiscVCpu::ram_off(self.video.base).filter(|&b| b + total <= self.cpu.ram.len())
+        else {
+            self.framebuffer_rgba.fill(0);
+            let img = ImageData::new_with_u8_clamped_array_and_sh(
+                wasm_bindgen::Clamped(&self.framebuffer_rgba),
+                w as u32,
+                h as u32,
+            )?;
+            return self.ctx.put_image_data(&img, 0.0, 0.0);
+        };
+        let fb = &self.cpu.ram[base_off..base_off + total];
+        let dst = &mut self.framebuffer_rgba;
+
+        // Two ring-buffer pointers, always a width apart.
+        // Advance by 2 per column-pair; wrap by subtraction (no division).
+        let mut p0 = off;
+        let mut p1 = if off + w < total {
+            off + w
+        } else {
+            off + w - total
+        };
+
+        for r2 in 0..h / 2 {
+            let r = r2 * 2;
+            for c2 in 0..w / 2 {
+                let c = c2 * 2;
+
+                // Four bytes: (even_row, even_col), (even_row, odd_col),
+                //             (odd_row,  even_col), (odd_row,  odd_col)
+                let b0 = fb[p0];
+                let b1 = fb[p0 + 1];
+                let b2 = fb[p1];
+                let b3 = fb[p1 + 1];
+
+                // Reconstruct 6-bit U and V from the upper 3 bits of each pair.
+                let u_raw = (b0 >> 5 << 3) | (b1 >> 5);
+                let v_raw = (b2 >> 5 << 3) | (b3 >> 5);
+
+                // Scale to 8-bit and centre at 0 for BT.601 (neutral = 128 → 0).
+                let u_c = scale6(u_raw) as i32 - 128;
+                let v_c = scale6(v_raw) as i32 - 128;
+
+                // Precompute chroma-only fixed-point terms (×1024) shared by
+                // all four pixels.  BT.601 full-swing coefficients:
+                //   R = Y + 1.13983·V  → Y + (1167·v_c >> 10)
+                //   G = Y - 0.39465·U - 0.58060·V → Y + ((-404·u_c - 594·v_c) >> 10)
+                //   B = Y + 2.03211·U  → Y + (2081·u_c >> 10)
+                let cr = 1167 * v_c;
+                let cg = -404 * u_c - 594 * v_c;
+                let cb = 2081 * u_c;
+
+                // Emit four pixels, each with its own 5-bit luma.
+                for (b, row, col) in [
+                    (b0, r, c),
+                    (b1, r, c + 1),
+                    (b2, r + 1, c),
+                    (b3, r + 1, c + 1),
+                ] {
+                    let y = scale5(b & 0x1F) as i32 * 1024;
+                    let o = (row * w + col) * 4;
+                    dst[o] = ((y + cr) >> 10).clamp(0, 255) as u8;
+                    dst[o + 1] = ((y + cg) >> 10).clamp(0, 255) as u8;
+                    dst[o + 2] = ((y + cb) >> 10).clamp(0, 255) as u8;
+                    dst[o + 3] = 255;
+                }
+
+                // Advance pointers by 2, wrapping at buffer end.
+                p0 += 2;
+                if p0 >= total {
+                    p0 -= total;
+                }
+                p1 += 2;
+                if p1 >= total {
+                    p1 -= total;
+                }
+            }
+            // Skip the odd row already handled by p1.
+            p0 += w;
+            if p0 >= total {
+                p0 -= total;
+            }
+            p1 += w;
+            if p1 >= total {
+                p1 -= total;
+            }
+        }
+
+        let img = ImageData::new_with_u8_clamped_array_and_sh(
+            wasm_bindgen::Clamped(dst),
+            w as u32,
+            h as u32,
+        )?;
+        self.ctx.put_image_data(&img, 0.0, 0.0)
+    }
+
     fn update(&mut self, now: f64) -> Result<(), JsValue> {
-        const BATCH: u32 = 1000_000;
+        const BATCH: u32 = 1_000_000;
         const RENDER_INTVL: f64 = 1000.0 / 60.0;
         const SAVE_INTVL: f64 = 10_000.0;
 
@@ -722,45 +867,26 @@ impl App {
             let w = self.video.width as usize;
             let h = self.video.height as usize;
             let total = w * h;
-            let base  = self.video.base;
-            let off   = self.video.offset as usize;
 
             // Resize canvas and RGBA buffer if video mode changed
-            if let Some(canvas) = self.ctx.canvas() {
-                if canvas.width() != w as u32 || canvas.height() != h as u32 {
-                    canvas.set_width(w as u32);
-                    canvas.set_height(h as u32);
-                    self.framebuffer_rgba.resize(total * 4, 0);
-                }
+            if let Some(canvas) = self.ctx.canvas()
+                && (canvas.width() != w as u32 || canvas.height() != h as u32)
+            {
+                canvas.set_width(w as u32);
+                canvas.set_height(h as u32);
+                self.framebuffer_rgba.resize(total * 4, 0);
             }
 
-            for i in 0..total {
-                let pixel_addr = base.wrapping_add(((off + i) % total) as u32);
-                let c = if let Some(o) = RiscVCpu::ram_off(pixel_addr) {
-                    if o < self.cpu.ram.len() { self.cpu.ram[o] } else { 0 }
-                } else { 0 };
-		// extract
-		let (r,g,b) = ((c >> 5) & 7, (c >> 2) & 7, (c >> 0) & 3);
-		// scale to (255, 255, 255)
-		let (r,g,b) = ((r as u32 * 291 + 4) / 8, (g as u32 * 291 + 4) / 8, b as u32 * 85);
-                let o = i * 4;
-                self.framebuffer_rgba[o]     = r as u8;
-                self.framebuffer_rgba[o + 1] = g as u8;
-                self.framebuffer_rgba[o + 2] = b as u8;
-                self.framebuffer_rgba[o + 3] = 255;
-            }
-            let img = ImageData::new_with_u8_clamped_array_and_sh(
-                wasm_bindgen::Clamped(&self.framebuffer_rgba),
-                w as u32,
-                h as u32,
-            )?;
-            self.ctx.put_image_data(&img, 0.0, 0.0)?;
+            self.render_fb()?;
             self.last_render = now;
         }
 
         if now - self.last_save >= SAVE_INTVL {
             let data = self.export_state();
-            let _ = future_to_promise(async move { opfs_write(&data).await.map(|_| JsValue::UNDEFINED) });
+            let _ =
+                future_to_promise(
+                    async move { opfs_write(&data).await.map(|_| JsValue::UNDEFINED) },
+                );
             self.last_save = now;
         }
         Ok(())
@@ -769,18 +895,32 @@ impl App {
     fn import_state(&mut self, data: &[u8]) -> Result<(), String> {
         Self::decode_state(&mut self.cpu, &mut self.video, data)?;
         let saved = self.export_state();
-        let _ = future_to_promise(async move { opfs_write(&saved).await.map(|_| JsValue::UNDEFINED) });
+        let _ =
+            future_to_promise(async move { opfs_write(&saved).await.map(|_| JsValue::UNDEFINED) });
         Ok(())
     }
 
     fn reset_state(&mut self) {
-        self.cpu   = RiscVCpu::new();
+        self.cpu = RiscVCpu::new();
         self.video = VideoRegs::new();
-        self.uart  = Uart::new();
+        self.uart = Uart::new();
         let data = self.export_state();
-	self.cpu.load_demo();
-        let _ = future_to_promise(async move { opfs_write(&data).await.map(|_| JsValue::UNDEFINED) });
+        self.cpu.load_demo();
+        let _ =
+            future_to_promise(async move { opfs_write(&data).await.map(|_| JsValue::UNDEFINED) });
     }
+}
+
+/// Scale a 5-bit luma value to 8-bit by bit-replication: 0→0, 31→255.
+#[inline(always)]
+fn scale5(v: u8) -> u8 {
+    (v << 3) | (v >> 2)
+}
+
+/// Scale a 6-bit chroma value to 8-bit by bit-replication: 0→0, 63→255.
+#[inline(always)]
+fn scale6(v: u8) -> u8 {
+    (v << 2) | (v >> 4)
 }
 
 // ── entry point ───────────────────────────────────────────────────────────────
@@ -791,10 +931,16 @@ pub async fn run() -> Result<(), JsValue> {
     web_sys::console::log_1(&"[rv32] starting".into());
     web_sys::console::log_1(&"[rv32] reading OPFS state".into());
     let initial_state = match opfs_read().await {
-        Ok(s)  => { web_sys::console::log_1(&format!("[rv32] OPFS read ok, state={}", s.is_some()).into()); s }
-        Err(e) => { web_sys::console::warn_1(&format!("[rv32] OPFS read failed: {:?}", e).into()); None }
+        Ok(s) => {
+            web_sys::console::log_1(&format!("[rv32] OPFS read ok, state={}", s.is_some()).into());
+            s
+        }
+        Err(e) => {
+            web_sys::console::warn_1(&format!("[rv32] OPFS read failed: {:?}", e).into());
+            None
+        }
     };
-    let window   = web_sys::window().unwrap();
+    let window = web_sys::window().unwrap();
     let document = window.document().unwrap();
     web_sys::console::log_1(&"[rv32] calling setup_app".into());
     match setup_app(&document, &window, initial_state) {
@@ -890,7 +1036,8 @@ fn setup_app(
         let on_focus = Closure::wrap(Box::new(move || {
             let _ = canvas_el.set_attribute("class", "active");
         }) as Box<dyn FnMut()>);
-        hidden_input.add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref())?;
+        hidden_input
+            .add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref())?;
         on_focus.forget();
 
         let on_blur = Closure::wrap(Box::new(move || {
@@ -902,7 +1049,9 @@ fn setup_app(
 
     let hint = document.create_element("div")?;
     hint.set_id("hint");
-    hint.set_text_content(Some("Tap/click canvas to open keyboard, then type to send to UART"));
+    hint.set_text_content(Some(
+        "Tap/click canvas to open keyboard, then type to send to UART",
+    ));
     body.append_child(&hint)?;
 
     // Styles
@@ -957,10 +1106,10 @@ fn setup_app(
                 .filter(|v| v.is_function())
                 .is_some()
             {
-                let win2   = win.clone();
+                let win2 = win.clone();
                 let doc_c2 = doc_c.clone();
                 spawn_local(async move {
-                    if let Err(_) = save_via_picker(&win2, &data).await {
+                    if save_via_picker(&win2, &data).await.is_err() {
                         // picker cancelled or failed — silent
                         let _ = doc_c2; // keep alive
                     }
@@ -975,7 +1124,7 @@ fn setup_app(
 
     // Load
     {
-        let app_c  = app.clone();
+        let app_c = app.clone();
         let input_c = upload_input.clone();
         let load_cb = Closure::wrap(Box::new(move || {
             let win: JsValue = web_sys::window().unwrap().into();
@@ -995,45 +1144,48 @@ fn setup_app(
                             }
                         }
                         Ok(None) => {} // cancelled
-                        Err(e)   => web_sys::console::error_1(&format!("Load failed: {:?}", e).into()),
+                        Err(e) => {
+                            web_sys::console::error_1(&format!("Load failed: {:?}", e).into())
+                        }
                     }
                 });
             } else {
                 // Safari fallback: clear value first so change fires even for same filename
                 input_c.set_value("");
-                let _ = input_c.click();
+                input_c.click();
             }
         }) as Box<dyn FnMut()>);
         load_btn.add_event_listener_with_callback("click", load_cb.as_ref().unchecked_ref())?;
         load_cb.forget();
 
         // Hidden-input change handler (fallback path)
-        let app_c2   = app.clone();
+        let app_c2 = app.clone();
         let input_c2 = upload_input.clone();
         let change_cb = Closure::wrap(Box::new(move |_e: web_sys::Event| {
-            if let Some(files) = input_c2.files() {
-                if let Some(file) = files.get(0) {
-                    let reader  = FileReader::new().unwrap();
-                    let app_cc  = app_c2.clone();
-                    let on_load = Closure::wrap(Box::new(move |e: ProgressEvent| {
-                        let reader = e.target().unwrap().dyn_into::<FileReader>().unwrap();
-                        if let Ok(result) = reader.result() {
-                            if let Ok(ab) = result.dyn_into::<js_sys::ArrayBuffer>() {
-                                let data = js_sys::Uint8Array::new(&ab).to_vec();
-                                match app_cc.borrow_mut().import_state(&data) {
-                                    Ok(()) => web_sys::console::log_1(&"State loaded.".into()),
-                                    Err(e) => web_sys::console::error_1(&e.into()),
-                                }
-                            }
+            if let Some(files) = input_c2.files()
+                && let Some(file) = files.get(0)
+            {
+                let reader = FileReader::new().unwrap();
+                let app_cc = app_c2.clone();
+                let on_load = Closure::wrap(Box::new(move |e: ProgressEvent| {
+                    let reader = e.target().unwrap().dyn_into::<FileReader>().unwrap();
+                    if let Ok(result) = reader.result()
+                        && let Ok(ab) = result.dyn_into::<js_sys::ArrayBuffer>()
+                    {
+                        let data = js_sys::Uint8Array::new(&ab).to_vec();
+                        match app_cc.borrow_mut().import_state(&data) {
+                            Ok(()) => web_sys::console::log_1(&"State loaded.".into()),
+                            Err(e) => web_sys::console::error_1(&e.into()),
                         }
-                    }) as Box<dyn FnMut(_)>);
-                    reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
-                    on_load.forget();
-                    let _ = reader.read_as_array_buffer(&file);
-                }
+                    }
+                }) as Box<dyn FnMut(_)>);
+                reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
+                on_load.forget();
+                let _ = reader.read_as_array_buffer(&file);
             }
         }) as Box<dyn FnMut(_)>);
-        upload_input.add_event_listener_with_callback("change", change_cb.as_ref().unchecked_ref())?;
+        upload_input
+            .add_event_listener_with_callback("change", change_cb.as_ref().unchecked_ref())?;
         change_cb.forget();
     }
 
@@ -1126,66 +1278,67 @@ fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Resul
 async fn save_via_picker(win: &JsValue, data: &[u8]) -> Result<(), JsValue> {
     let opts = js_sys::Object::new();
     Reflect::set(&opts, &"suggestedName".into(), &"riscv_state.riscv".into())?;
-    let show = Reflect::get(win, &"showSaveFilePicker".into())?
-        .dyn_into::<js_sys::Function>()?;
-    let fh = JsFuture::from(
-        show.call1(win, &opts)?.dyn_into::<js_sys::Promise>()?
-    ).await?;
-    let create_writable = Reflect::get(&fh, &"createWritable".into())?
-        .dyn_into::<js_sys::Function>()?;
-    let writable = JsFuture::from(
-        create_writable.call0(&fh)?.dyn_into::<js_sys::Promise>()?
-    ).await?;
+    let show = Reflect::get(win, &"showSaveFilePicker".into())?.dyn_into::<js_sys::Function>()?;
+    let fh = JsFuture::from(show.call1(win, &opts)?.dyn_into::<js_sys::Promise>()?).await?;
+    let create_writable =
+        Reflect::get(&fh, &"createWritable".into())?.dyn_into::<js_sys::Function>()?;
+    let writable =
+        JsFuture::from(create_writable.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
     let arr = js_sys::Uint8Array::from(data);
-    let write_fn = Reflect::get(&writable, &"write".into())?
-        .dyn_into::<js_sys::Function>()?;
-    JsFuture::from(write_fn.call1(&writable, &arr)?.dyn_into::<js_sys::Promise>()?).await?;
-    let close_fn = Reflect::get(&writable, &"close".into())?
-        .dyn_into::<js_sys::Function>()?;
+    let write_fn = Reflect::get(&writable, &"write".into())?.dyn_into::<js_sys::Function>()?;
+    JsFuture::from(
+        write_fn
+            .call1(&writable, &arr)?
+            .dyn_into::<js_sys::Promise>()?,
+    )
+    .await?;
+    let close_fn = Reflect::get(&writable, &"close".into())?.dyn_into::<js_sys::Function>()?;
     JsFuture::from(close_fn.call0(&writable)?.dyn_into::<js_sys::Promise>()?).await?;
     Ok(())
 }
 
 fn save_via_blob(document: &Document, data: &[u8]) {
-    let arr   = js_sys::Uint8Array::from(data);
+    let arr = js_sys::Uint8Array::from(data);
     let parts = js_sys::Array::new();
     parts.push(&arr);
     let props = BlobPropertyBag::new();
     props.set_type("application/octet-stream");
-    if let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &props) {
-        if let Ok(url) = Url::create_object_url_with_blob(&blob) {
-            if let Ok(Ok(a)) = document.create_element("a").map(|e| e.dyn_into::<HtmlAnchorElement>()) {
-                a.set_href(&url);
-                a.set_download("riscv_state.riscv");
-                a.click();
-                let _ = Url::revoke_object_url(&url);
-            }
-        }
+    if let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &props)
+        && let Ok(url) = Url::create_object_url_with_blob(&blob)
+        && let Ok(Ok(a)) = document
+            .create_element("a")
+            .map(|e| e.dyn_into::<HtmlAnchorElement>())
+    {
+        a.set_href(&url);
+        a.set_download("riscv_state.riscv");
+        a.click();
+        let _ = Url::revoke_object_url(&url);
     }
 }
 
 /// Returns Ok(None) if the user cancelled the picker.
 async fn load_via_picker(win: &JsValue) -> Result<Option<Vec<u8>>, JsValue> {
-    let show = Reflect::get(win, &"showOpenFilePicker".into())?
-        .dyn_into::<js_sys::Function>()?;
-    let result = JsFuture::from(
-        show.call0(win)?.dyn_into::<js_sys::Promise>()?
-    ).await;
+    let show = Reflect::get(win, &"showOpenFilePicker".into())?.dyn_into::<js_sys::Function>()?;
+    let result = JsFuture::from(show.call0(win)?.dyn_into::<js_sys::Promise>()?).await;
     let list = match result {
         Err(e) => {
             // AbortError means the user cancelled — not a real error
             let name = Reflect::get(&e, &"name".into()).unwrap_or(JsValue::UNDEFINED);
-            if name == JsValue::from_str("AbortError") { return Ok(None); }
+            if name == JsValue::from_str("AbortError") {
+                return Ok(None);
+            }
             return Err(e);
         }
         Ok(v) => v,
     };
-    let fh      = Reflect::get(&list, &"0".into())?;
+    let fh = Reflect::get(&list, &"0".into())?;
     let get_file = Reflect::get(&fh, &"getFile".into())?.dyn_into::<js_sys::Function>()?;
-    let file    = JsFuture::from(get_file.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
-    let ab_fn   = Reflect::get(&file, &"arrayBuffer".into())?.dyn_into::<js_sys::Function>()?;
-    let ab      = JsFuture::from(ab_fn.call0(&file)?.dyn_into::<js_sys::Promise>()?).await?;
-    Ok(Some(js_sys::Uint8Array::new(&ab.dyn_into::<js_sys::ArrayBuffer>()?.into()).to_vec()))
+    let file = JsFuture::from(get_file.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
+    let ab_fn = Reflect::get(&file, &"arrayBuffer".into())?.dyn_into::<js_sys::Function>()?;
+    let ab = JsFuture::from(ab_fn.call0(&file)?.dyn_into::<js_sys::Promise>()?).await?;
+    Ok(Some(
+        js_sys::Uint8Array::new(&ab.dyn_into::<js_sys::ArrayBuffer>()?.into()).to_vec(),
+    ))
 }
 
 // ── OPFS ─────────────────────────────────────────────────────────────────────
@@ -1198,13 +1351,12 @@ async fn opfs_dir() -> Result<JsValue, JsValue> {
     }
     let storage = Reflect::get(&navigator, &"storage".into())?;
     if !storage.is_object() {
-        return Err(JsValue::from_str("navigator.storage is not available (non-secure context or unsupported browser)"));
+        return Err(JsValue::from_str(
+            "navigator.storage is not available (non-secure context or unsupported browser)",
+        ));
     }
-    let get_dir = Reflect::get(&storage, &"getDirectory".into())?
-        .dyn_into::<js_sys::Function>()?;
-    let dir = JsFuture::from(
-        get_dir.call0(&storage)?.dyn_into::<js_sys::Promise>()?,
-    ).await?;
+    let get_dir = Reflect::get(&storage, &"getDirectory".into())?.dyn_into::<js_sys::Function>()?;
+    let dir = JsFuture::from(get_dir.call0(&storage)?.dyn_into::<js_sys::Promise>()?).await?;
     Ok(dir)
 }
 
@@ -1216,31 +1368,30 @@ pub async fn opfs_write(data: &[u8]) -> Result<(), JsValue> {
 
     let opts = js_sys::Object::new();
     Reflect::set(&opts, &"create".into(), &JsValue::TRUE)?;
-    let get_fh = Reflect::get(&dir, &"getFileHandle".into())?
-        .dyn_into::<js_sys::Function>()?;
+    let get_fh = Reflect::get(&dir, &"getFileHandle".into())?.dyn_into::<js_sys::Function>()?;
     let fh = JsFuture::from(
-        get_fh.call2(&dir, &OPFS_FILENAME.into(), &opts)?
+        get_fh
+            .call2(&dir, &OPFS_FILENAME.into(), &opts)?
             .dyn_into::<js_sys::Promise>()?,
-    ).await?;
+    )
+    .await?;
 
-    let create_writable = Reflect::get(&fh, &"createWritable".into())?
-        .dyn_into::<js_sys::Function>()?;
-    let writable = JsFuture::from(
-        create_writable.call0(&fh)?.dyn_into::<js_sys::Promise>()?,
-    ).await?;
+    let create_writable =
+        Reflect::get(&fh, &"createWritable".into())?.dyn_into::<js_sys::Function>()?;
+    let writable =
+        JsFuture::from(create_writable.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
 
     let arr = js_sys::Uint8Array::from(data);
-    let write_fn = Reflect::get(&writable, &"write".into())?
-        .dyn_into::<js_sys::Function>()?;
+    let write_fn = Reflect::get(&writable, &"write".into())?.dyn_into::<js_sys::Function>()?;
     JsFuture::from(
-        write_fn.call1(&writable, &arr)?.dyn_into::<js_sys::Promise>()?,
-    ).await?;
+        write_fn
+            .call1(&writable, &arr)?
+            .dyn_into::<js_sys::Promise>()?,
+    )
+    .await?;
 
-    let close_fn = Reflect::get(&writable, &"close".into())?
-        .dyn_into::<js_sys::Function>()?;
-    JsFuture::from(
-        close_fn.call0(&writable)?.dyn_into::<js_sys::Promise>()?,
-    ).await?;
+    let close_fn = Reflect::get(&writable, &"close".into())?.dyn_into::<js_sys::Function>()?;
+    JsFuture::from(close_fn.call0(&writable)?.dyn_into::<js_sys::Promise>()?).await?;
 
     Ok(())
 }
@@ -1251,27 +1402,25 @@ async fn opfs_read() -> Result<Option<Vec<u8>>, JsValue> {
         Err(_) => return Ok(None), // OPFS unavailable — no saved state
     };
 
-    let get_fh = Reflect::get(&dir, &"getFileHandle".into())?
-        .dyn_into::<js_sys::Function>()?;
+    let get_fh = Reflect::get(&dir, &"getFileHandle".into())?.dyn_into::<js_sys::Function>()?;
     let fh = match JsFuture::from(
-        get_fh.call1(&dir, &OPFS_FILENAME.into())?
+        get_fh
+            .call1(&dir, &OPFS_FILENAME.into())?
             .dyn_into::<js_sys::Promise>()?,
-    ).await {
+    )
+    .await
+    {
         Ok(v) => v,
         Err(_) => return Ok(None), // file doesn't exist yet
     };
 
-    let get_file = Reflect::get(&fh, &"getFile".into())?
-        .dyn_into::<js_sys::Function>()?;
-    let file = JsFuture::from(
-        get_file.call0(&fh)?.dyn_into::<js_sys::Promise>()?,
-    ).await?;
+    let get_file = Reflect::get(&fh, &"getFile".into())?.dyn_into::<js_sys::Function>()?;
+    let file = JsFuture::from(get_file.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
 
-    let ab_fn = Reflect::get(&file, &"arrayBuffer".into())?
-        .dyn_into::<js_sys::Function>()?;
-    let ab = JsFuture::from(
-        ab_fn.call0(&file)?.dyn_into::<js_sys::Promise>()?,
-    ).await?;
+    let ab_fn = Reflect::get(&file, &"arrayBuffer".into())?.dyn_into::<js_sys::Function>()?;
+    let ab = JsFuture::from(ab_fn.call0(&file)?.dyn_into::<js_sys::Promise>()?).await?;
 
-    Ok(Some(js_sys::Uint8Array::new(&ab.dyn_into::<js_sys::ArrayBuffer>()?.into()).to_vec()))
+    Ok(Some(
+        js_sys::Uint8Array::new(&ab.dyn_into::<js_sys::ArrayBuffer>()?.into()).to_vec(),
+    ))
 }
