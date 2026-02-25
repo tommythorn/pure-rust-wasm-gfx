@@ -1,12 +1,11 @@
 #include "prelude.h"
 
-int main(int c, char **v) {    
+int main(int c, char **v) {
+    vid_setmode(400,200);
     puts("Welcome to ");
-    cursor_fg = 192;
+    cursor_fg = 63 | (31 << 12);
     cursor_bg = 0;
     puts("RV32IM on WASM");
-    cursor_fg = 255;
-    cursor_bg = 0;
     puts(" demo\n"
 	 "\n"
 	 "This is a from-scratch design that is design study for Simmerv\n"
@@ -23,8 +22,8 @@ int main(int c, char **v) {
       int c = getchar();
       if (c == '!') {
 	for (int i = 1; i < 100000; i += i+1) {
-	  console_putint(i);
-	  putchar('\n');
+	    putint(i, &console_putchar);
+	    putchar('\n');
 	}
       } else if (c == '?') {
 	for (int j = 0; j < 4; ++j)
@@ -36,7 +35,13 @@ int main(int c, char **v) {
 	    volatile unsigned char *p = FB + y * 400 + x;
 	    *p ^= 255;
 	  }
-      } else
+      } else if (' ' <= c && c <= 127 || c == '\n')
 	putchar(c);
+      else {
+	putchar('\\');
+	putchar('x');
+	for (int i = 0; i < 4; ++i)
+	  putchar("012345678abcdef"[(c >> (12 - i*4)) & 15]);
+      }
     }
 }

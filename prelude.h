@@ -1,24 +1,32 @@
 #ifndef _PRELUDE_H
 #define _PRELUDE_H 1
+
+typedef unsigned int   u32;
+typedef          int   s32;
+typedef unsigned short u16;
+typedef          short s16;
+typedef unsigned char  u8;
+typedef          char  s8;
+
 void _start(void) __attribute__((section(".text.start")));
 int main(int, char**);
 static void vid_invert_char(int x, int y);
-static void console_putint(int x);
+static void putint(int x, void (*)(int));
 
-#define FB     ((volatile unsigned char*)0x20200000)
+#define FB     ((volatile u8*)0x20200000)
 #define UARTX  ((volatile int*)0x10100000)
 #define UARTR  ((volatile int*)0x10100004)
-#define VIDREG ((volatile unsigned int*)0x10000000)
+#define VIDREG ((volatile u32*)0x10000000)
 /* VIDREG[0]=width  VIDREG[1]=height  VIDREG[2]=base
    VIDREG[3]=offset VIDREG[4]=frame (r/o vsync counter) */
 
-#define VID_W   400
-#define VID_H   200
+//#define VID_W   400
+//#define VID_H   200
 #define CHAR_W  5
 #define CHAR_H  8
-#define COLS    (VID_W / CHAR_W)
-#define ROWS    (VID_H / CHAR_H)   /* 60  */
-#define FB_SIZE (VID_W * VID_H)
+int COLS;
+int ROWS;
+int FB_SIZE;
 
 enum vid_regs {
   vid_width,
@@ -35,7 +43,7 @@ static unsigned scroll_top = 0;
 static unsigned cursor_x, cursor_y, cursor_fg, cursor_bg;
 
 #define memset our_memset
-static void our_memset(void *p_void, int v, unsigned int size) {
+static void our_memset(void *p_void, int v, u32 size) {
     // Much to improve here
 
     char *p = p_void;
@@ -52,7 +60,7 @@ static int console_getchar(void) {
     const int FPS = 60; // XXX is this really always the case?
     const int CURSOR_HZ = 2; // Following vt102
     const int DELTA = FPS/CURSOR_HZ/2;
-    int f_flip = VIDREG[vid_frameno] + DELTA;
+    int f_flip = VIDREG[vid_frameno];
     while ((key = *UARTR) & 0x80000000) {
 	int f = VIDREG[vid_frameno];
 	if (f == f_flip) {
@@ -68,12 +76,16 @@ static int console_getchar(void) {
     return key;
 }
 
+static void uart_putchar(int ch) {
+    *UARTX = ch;
+}
+
 static void uart_puts(char *s) {
     while (*s)
 	*UARTX = *s++;
 }
 
-static unsigned char spleentt[CHAR_H*(128-32)] = {
+static u8 spleentt[CHAR_H*(128-32)] = {
     /* 8x5 font data for ' '..'~' */
     /* 0x20 '0' */
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -271,30 +283,30 @@ static unsigned char spleentt[CHAR_H*(128-32)] = {
 /* Physical framebuffer address for pixel column x in scan-line row scan_row,
    where scan_row is an absolute pixel row (not a character row). */
 static inline unsigned phys(unsigned scan_row, unsigned col) {
-    return (scroll_top + scan_row * VID_W + col) % FB_SIZE;
+    return (scroll_top + scan_row * VIDREG[vid_width] + col) % FB_SIZE;
 }
 
 static void scroll_up(void) {
     const int SPEED = 2; // Must be power-of-2
     // Smooth scrolling, a 40 year old dream
     for (int i = 0; i < CHAR_H/SPEED; ++i) {
-	unsigned char *p = (unsigned char*)FB + scroll_top;
+	u8 *p = (u8*)FB + scroll_top;
 
 	/* Advance scroll_top by two rows. */
-	scroll_top = (scroll_top + SPEED*VID_W) % FB_SIZE;
+	scroll_top = (scroll_top + SPEED * VIDREG[vid_width]) % FB_SIZE;
 	/* Write new shadow offset and wait for the next vsync so the change
 	   takes effect before we clear and draw into the new bottom row. */
 	VIDREG[vid_offset] = scroll_top;
 
 	/* Clear the newly exposed bottom row. */
-	unsigned char *p_end = (unsigned char*)FB + FB_SIZE;
-	unsigned char *p_start = (unsigned char*)FB + scroll_top;
+	u8 *p_end = (u8*)FB + FB_SIZE;
+	u8 *p_start = (u8*)FB + scroll_top;
 
-	if (p + 2*VID_W < p_end)
-	    memset(p, 0, SPEED*VID_W);
+	if (p + 2*VIDREG[vid_width] < p_end)
+	    memset(p, 0, SPEED*VIDREG[vid_width]);
 	else {
 	    memset(p, 0, p_end - p);
-	    memset(p_start, 0, 2*VID_W - (p_end - p));
+	    memset(p_start, 0, 2*VIDREG[vid_width] - (p_end - p));
 	}
 
 	unsigned f = VIDREG[vid_frameno];
@@ -303,13 +315,49 @@ static void scroll_up(void) {
     }
 }
 
+static void vid_plot(int x, int y, int y5u6v6) {
+    // YUV 4:2:0 5.6.6 with a simpler layout:
+    // Y values are in a simple 4:4:4 payout, U values are in even row, V in odd
+    // FB: p00 p01 p10 p11  p02 p03 p12 p13  p04 p05 p14 p15 ...
+    //                              ^ = (x / 2 * 4) + x % 2 +
+    //                                  (y / 2 * 2 * w) + y % 2 * 2
+ 
+    // INV: we require and assume that offset is always aligned to the
+    // beginning of a 2x2 pixel cube.  This implies among other
+    // things, that we do not need to check for wrap-around.
+
+    int w = VIDREG[vid_width];
+    int offset = (x & ~1) + (y & ~1) * w + scroll_top;
+    if (FB_SIZE <= offset) offset -= FB_SIZE;
+    u8 *fb = (u8*) &FB[offset];
+    
+    // Force color, preserve intensity
+    int u = (y5u6v6 >> 6) & 63;
+    int v = (y5u6v6 >> 0) & 63;
+    /*
+    fb[0] = (fb[0] & 31) | (u >> 3 << 5);
+    fb[1] = (fb[1] & 31) | (u << 5);
+    fb[w] = (fb[w] & 31) | (v >> 3 << 5);
+    fb[w+1] = (fb[w+1] & 31) | (v << 5);
+    */
+    u8 *p = &fb[(x &  1) + (y & 1) * w];
+    *p= (*p & (7 << 5)) | ((y5u6v6 >> 12) & 31);
+}
+
 static void vid_render_char(int x, int y, char c) {
     for (int i = 0; i < CHAR_H; i++) {
-	unsigned char m = spleentt[(c - ' ') * CHAR_H + i];
+	u8 m = spleentt[(c - ' ') * CHAR_H + i];
+
+
 	unsigned scan_row = y * CHAR_H + i;
 	unsigned base_col = x * CHAR_W;
-	for (int j = 0; j < CHAR_W; j++)
-	    FB[phys(scan_row, base_col + j)] = (m & (1 << j)) ? cursor_fg : cursor_bg;
+
+	for (int j = 0; j < CHAR_W; j++) {
+	  if (m & (1 << j))
+	    vid_plot(base_col + j, scan_row, cursor_fg);
+	  else
+	    vid_plot(base_col + j, scan_row, cursor_bg);
+	}
     }
 }
 
@@ -318,12 +366,12 @@ static void vid_invert_char(int x, int y) {
 	unsigned scan_row = y * CHAR_H + i;
 	unsigned base_col = x * CHAR_W;
 	for (int j = 0; j < CHAR_W; j++)
-	    FB[phys(scan_row, base_col + j)] ^= 255;
+	    FB[phys(scan_row, base_col + j)] ^= 31;
     }
 }
 
 #define putchar console_putchar
-static void console_putchar(char c) {
+static void console_putchar(int c) {
     //    uart_putc(c);
     if (' ' <= c && c < 127) {
         vid_render_char(cursor_x, cursor_y, c);
@@ -335,7 +383,7 @@ static void console_putchar(char c) {
     } else if (c == '\n') {
         cursor_x = 0;
         cursor_y++;
-    } else if (c == 8) {
+    } else if (c == 127) {
 	if (!(cursor_x == 0 && cursor_y == 0)) {
 	    if (cursor_x == 0) {
 		cursor_x = COLS - 1;
@@ -354,7 +402,7 @@ static void console_putchar(char c) {
 	putchar(hex[(c >> 0) & 15]);
 
 	// EXPERIMENT:
-	console_putint(VIDREG[vid_frameno]);
+	putint(VIDREG[vid_frameno], &console_putchar);
 	putchar('\n');
 
 	unsigned size = VIDREG[vid_width] * VIDREG[vid_height];
@@ -378,15 +426,42 @@ static void console_puts(char *s) {
         putchar(*s++);
 }
 
-static void console_putint(int x) {
-  if (x < 0) {
-    putchar('-');
-    x = -x;
-  }
+static void putint(int x, void (*putc)(int)) {
+    if (x < 0) {
+	(*putc)('-');
+	x = -x;
+    }
 
-  if (10 <= x)
-    console_putint(x / 10);
-  putchar('0' + (x % 10));
+    if (10 <= x)
+	putint(x / 10, putc);
+    (*putc)('0' + (x % 10));
+}
+
+void vid_setmode(int w, int h) {
+    /* Point the display at our framebuffer (2 MiB past code base). */
+
+    // Both must be even
+    w = (w + 1) & ~1;
+    h = (h + 1) & ~1;
+
+    VIDREG[vid_base] = (u32)FB;
+    VIDREG[vid_width] = w;
+    VIDREG[vid_height] = h;
+    FB_SIZE = VIDREG[vid_width] * VIDREG[vid_height];
+    COLS = VIDREG[vid_width] / CHAR_W;
+    ROWS = VIDREG[vid_height] / CHAR_H;
+    cursor_x = cursor_y = 0;
+    cursor_fg = 0;
+    cursor_bg = ~0;
+    uart_puts("vid_setmode(");
+    putint(w, &uart_putchar);
+    uart_puts(",");
+    putint(h, &uart_putchar);
+    uart_puts(") COLS = ");
+    putint(COLS, &uart_putchar);
+    uart_puts(" ROWS = ");
+    putint(ROWS, &uart_putchar);
+    uart_puts("\n");
 }
 
 #define printf no formatted printing yet
@@ -394,13 +469,7 @@ static void console_putint(int x) {
 static char *argv[] = {"program", 0};
 
 void _start() {
-    /* Point the display at our framebuffer (2 MiB past code base). */
-    VIDREG[vid_base] = (unsigned int)FB;
-    VIDREG[vid_width] = VID_W;
-    VIDREG[vid_height] = VID_H;
-
-    cursor_fg = 255;
-    cursor_bg = 0;
+    vid_setmode(400, 200);
 
     main(1, argv);
 
