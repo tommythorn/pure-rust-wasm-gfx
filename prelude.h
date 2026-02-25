@@ -322,8 +322,13 @@ static void vid_plot(int x, int y, int y5u6v6) {
     //                              ^ = (x / 2 * 4) + x % 2 +
     //                                  (y / 2 * 2 * w) + y % 2 * 2
  
+    // INV: we require and assume that offset is always aligned to the
+    // beginning of a 2x2 pixel cube.  This implies among other
+    // things, that we do not need to check for wrap-around.
+
     int w = VIDREG[vid_width];
-    int offset = (x & ~1) + (y & ~1) * w;
+    int offset = (x & ~1) + (y & ~1) * w + scroll_top;
+    if (FB_SIZE <= offset) offset -= FB_SIZE;
     u8 *fb = (u8*) &FB[offset];
     
     // Force color, preserve intensity
@@ -378,7 +383,7 @@ static void console_putchar(int c) {
     } else if (c == '\n') {
         cursor_x = 0;
         cursor_y++;
-    } else if (c == 8) {
+    } else if (c == 127) {
 	if (!(cursor_x == 0 && cursor_y == 0)) {
 	    if (cursor_x == 0) {
 		cursor_x = COLS - 1;

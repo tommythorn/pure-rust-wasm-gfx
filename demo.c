@@ -35,7 +35,13 @@ int main(int c, char **v) {
 	    volatile unsigned char *p = FB + y * 400 + x;
 	    *p ^= 255;
 	  }
-      } else
+      } else if (' ' <= c && c <= 127 || c == '\n')
 	putchar(c);
+      else {
+	putchar('\\');
+	putchar('x');
+	for (int i = 0; i < 4; ++i)
+	  putchar("012345678abcdef"[(c >> (12 - i*4)) & 15]);
+      }
     }
 }

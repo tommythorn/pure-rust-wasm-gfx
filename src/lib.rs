@@ -725,18 +725,162 @@ impl App {
         out
     }
 
-    fn handle_keypress(&mut self, key: &str) {
-        match key {
-            "Enter" => self.uart.push_char('\n'),
-            "Backspace" => self.uart.push_char('\x08'),
-            "Tab" => self.uart.push_char('\t'),
-            "Escape" => self.uart.push_char('\x1b'),
-            k if k.len() == 1 => {
-                if let Some(c) = k.chars().next() {
-                    self.uart.push_char(c);
+    // Push a string of bytes to the UART — used for multi-byte escape sequences.
+    fn push_bytes(&mut self, s: &str) {
+        for c in s.chars() {
+            self.uart.push_char(c);
+        }
+    }
+
+    // Handle a keydown event, returning true if the key was consumed so the
+    // subsequent `input` event can be suppressed.
+    fn handle_keydown(&mut self, key: &str, ctrl: bool, alt: bool, _meta: bool) -> bool {
+        // Ctrl+key: map letter/symbol to control character.
+        if ctrl && !alt {
+            let ch = match key {
+                // Ctrl+letter → C0 control codes 0x01..0x1A
+                k if k.len() == 1 => {
+                    let c = k.chars().next().unwrap();
+                    match c {
+                        'a'..='z' => Some((c as u8 - b'a' + 1) as char),
+                        'A'..='Z' => Some((c as u8 - b'A' + 1) as char),
+                        // Common Ctrl+symbol mappings
+                        ' ' => Some('\x00'), // NUL
+                        '[' => Some('\x1b'), // ESC
+                        '\\' => Some('\x1c'),
+                        ']' => Some('\x1d'),
+                        '^' => Some('\x1e'),
+                        '_' => Some('\x1f'),
+                        '2' => Some('\x00'),
+                        '3' => Some('\x1b'),
+                        '4' => Some('\x1c'),
+                        '5' => Some('\x1d'),
+                        '6' => Some('\x1e'),
+                        '7' => Some('\x1f'),
+                        '8' => Some('\x7f'), // DEL
+                        _ => None,
+                    }
                 }
+                "Enter" => Some('\n'),
+                "Backspace" => Some('\x08'),
+                "Escape" => Some('\x1b'),
+                _ => None,
+            };
+            if let Some(c) = ch {
+                self.uart.push_char(c);
+                return true;
             }
-            _ => {}
+        }
+
+        // Alt/Option+key: prefix with ESC (standard xterm behaviour).
+        if alt && !ctrl {
+            if key.len() == 1 {
+                self.uart.push_char('\x1b');
+                self.uart.push_char(key.chars().next().unwrap());
+                return true;
+            }
+            // Alt+special keys fall through to the escape-sequence table below,
+            // but with the modifier code set to 3 (alt) or 5 (ctrl+alt etc.)
+        }
+
+        // ANSI/xterm escape sequences.
+        // Modifier parameter: 1=plain, 2=shift, 3=alt, 4=shift+alt,
+        //                     5=ctrl, 6=shift+ctrl, 7=alt+ctrl, 8=shift+alt+ctrl
+        let mods: u8 = 1
+            + if false  { 1 } else { 0 }  // shift — handled by input event for printables
+            + if alt    { 2 } else { 0 }
+            + if ctrl   { 4 } else { 0 };
+
+        // Cursor / editing keys: SS3 form for plain, CSI with modifier otherwise.
+        macro_rules! cursor {
+            ($plain_ss3:expr, $csi_char:expr) => {{
+                if mods == 1 {
+                    self.push_bytes(concat!("\x1bO", $plain_ss3));
+                } else {
+                    self.push_bytes(&format!("\x1b[1;{}{}", mods, $csi_char));
+                }
+                true
+            }};
+        }
+        macro_rules! csi {
+            ($num:expr, $ch:expr) => {{
+                if mods == 1 {
+                    self.push_bytes(&format!("\x1b[{}{}", $num, $ch));
+                } else {
+                    self.push_bytes(&format!("\x1b[{};{}{}", $num, mods, $ch));
+                }
+                true
+            }};
+        }
+
+        match key {
+            // Plain non-printable keys
+            "Enter" => {
+                self.uart.push_char('\n');
+                true
+            }
+            "Backspace" => {
+                self.uart.push_char('\x7f');
+                true
+            } // DEL, not BS (xterm default)
+            "Tab" => {
+                self.uart.push_char('\t');
+                true
+            }
+            "Escape" => {
+                self.uart.push_char('\x1b');
+                true
+            }
+            "Delete" => csi!("3", "~"),
+
+            // Cursor keys
+            "ArrowUp" => cursor!("A", "A"),
+            "ArrowDown" => cursor!("B", "B"),
+            "ArrowRight" => cursor!("C", "C"),
+            "ArrowLeft" => cursor!("D", "D"),
+            "Home" => cursor!("H", "H"),
+            "End" => cursor!("F", "F"),
+
+            // Page / insert
+            "PageUp" => csi!("5", "~"),
+            "PageDown" => csi!("6", "~"),
+            "Insert" => csi!("2", "~"),
+
+            // Function keys F1-F12
+            "F1" => {
+                self.push_bytes("\x1bOP");
+                true
+            }
+            "F2" => {
+                self.push_bytes("\x1bOQ");
+                true
+            }
+            "F3" => {
+                self.push_bytes("\x1bOR");
+                true
+            }
+            "F4" => {
+                self.push_bytes("\x1bOS");
+                true
+            }
+            "F5" => csi!("15", "~"),
+            "F6" => csi!("17", "~"),
+            "F7" => csi!("18", "~"),
+            "F8" => csi!("19", "~"),
+            "F9" => csi!("20", "~"),
+            "F10" => csi!("21", "~"),
+            "F11" => csi!("23", "~"),
+            "F12" => csi!("24", "~"),
+
+            // Printable with modifier → consume in keydown, skip input event.
+            k if (ctrl || alt) && k.len() == 1 => {
+                // Already handled in the ctrl/alt blocks above; fall through
+                // shouldn't reach here, but return true to suppress input.
+                true
+            }
+
+            // Anything else (plain printable) — let the input event handle it.
+            _ => false,
         }
     }
 
@@ -1215,18 +1359,26 @@ fn setup_keyboard_events(
     hidden_input: &HtmlInputElement,
     app: Rc<RefCell<App>>,
 ) -> Result<(), JsValue> {
-    // keydown — special keys only. Single printable characters are intentionally
-    // skipped here; the `input` event below handles them so we don't double-fire.
+    // Track whether keydown already handled the current keystroke so the
+    // `input` event handler can skip it.  Shared between the two closures.
+    let consumed = Rc::new(RefCell::new(false));
+
+    // keydown — handles everything: special keys, cursor keys, modifier combos.
+    // Returns true when the key is fully handled so `input` can be suppressed.
     let app_c = app.clone();
+    let consumed_c = consumed.clone();
     let kd = Closure::wrap(Box::new(move |e: KeyboardEvent| {
         let k = e.key();
+        let ctrl = e.ctrl_key();
+        let alt = e.alt_key();
+        let meta = e.meta_key();
+
         app_c.borrow_mut().keys_pressed.insert(k.clone());
-        match k.as_str() {
-            "Enter" | "Backspace" | "Tab" | "Escape" => {
-                e.prevent_default();
-                app_c.borrow_mut().handle_keypress(&k);
-            }
-            _ => {}
+
+        let did_consume = app_c.borrow_mut().handle_keydown(&k, ctrl, alt, meta);
+        *consumed_c.borrow_mut() = did_consume;
+        if did_consume {
+            e.prevent_default();
         }
     }) as Box<dyn FnMut(_)>);
     hidden_input.add_event_listener_with_callback("keydown", kd.as_ref().unchecked_ref())?;
@@ -1239,20 +1391,24 @@ fn setup_keyboard_events(
     hidden_input.add_event_listener_with_callback("keyup", ku.as_ref().unchecked_ref())?;
     ku.forget();
 
-    // input event — fires for every character on both desktop and the iOS virtual
-    // keyboard. Read whatever landed in the field, push it to the UART, then clear
-    // so the field stays empty for the next keystroke.
+    // input event — handles plain printable characters on desktop and the iOS
+    // virtual keyboard. Skipped if keydown already consumed the keystroke.
     let app_c = app.clone();
+    let consumed_c = consumed.clone();
     let hi = hidden_input.clone();
     let on_input = Closure::wrap(Box::new(move |_e: web_sys::Event| {
         let val = hi.value();
+        hi.set_value("");
+        if *consumed_c.borrow() {
+            *consumed_c.borrow_mut() = false;
+            return;
+        }
         if !val.is_empty() {
             let mut a = app_c.borrow_mut();
             for c in val.chars() {
                 a.uart.push_char(c);
             }
         }
-        hi.set_value("");
     }) as Box<dyn FnMut(_)>);
     hidden_input.add_event_listener_with_callback("input", on_input.as_ref().unchecked_ref())?;
     on_input.forget();
