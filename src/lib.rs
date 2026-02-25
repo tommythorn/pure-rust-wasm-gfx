@@ -9,7 +9,7 @@
 // features = [
 //   "Document", "Element", "HtmlInputElement", "HtmlHeadElement",
 //   "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData",
-//   "Window", "Event", "EventTarget",
+//   "Window", "Performance", "Event", "EventTarget",
 //   "KeyboardEvent", "MouseEvent", "console",
 //   "HtmlButtonElement", "HtmlAnchorElement",
 //   "Blob", "BlobPropertyBag", "Url",
@@ -608,12 +608,20 @@ struct App {
     uart: Uart,
     video: VideoRegs,
     keys_pressed: HashSet<String>,
-    last_render: f64,
     last_save: f64,
+    last_log: f64,
+    // Adaptive cycle budget
+    perf_label: web_sys::HtmlElement,
+    cycles_per_frame: u64,
+    frame_start: f64,
 }
 
 impl App {
-    fn new(ctx: CanvasRenderingContext2d, initial_state: Option<Vec<u8>>) -> Self {
+    fn new(
+        ctx: CanvasRenderingContext2d,
+        perf_label: web_sys::HtmlElement,
+        initial_state: Option<Vec<u8>>,
+    ) -> Self {
         let mut cpu = RiscVCpu::new();
         let mut video = VideoRegs::new();
         if let Some(data) = initial_state {
@@ -629,8 +637,11 @@ impl App {
             uart: Uart::new(),
             video,
             keys_pressed: HashSet::new(),
-            last_render: 0.0,
             last_save: 0.0,
+            last_log: 0.0,
+            perf_label,
+            cycles_per_frame: 100_000, // conservative starting budget; adapts quickly
+            frame_start: 0.0,
         }
     }
 
@@ -734,33 +745,28 @@ impl App {
 
     // Handle a keydown event, returning true if the key was consumed so the
     // subsequent `input` event can be suppressed.
-    fn handle_keydown(&mut self, key: &str, ctrl: bool, alt: bool, _meta: bool) -> bool {
+    fn handle_keydown(
+        &mut self,
+        key: &str,
+        code: &str,
+        ctrl: bool,
+        alt: bool,
+        _meta: bool,
+    ) -> bool {
         // Ctrl+key: map letter/symbol to control character.
         if ctrl && !alt {
-            let ch = match key {
-                // Ctrl+letter → C0 control codes 0x01..0x1A
-                k if k.len() == 1 => {
-                    let c = k.chars().next().unwrap();
-                    match c {
-                        'a'..='z' => Some((c as u8 - b'a' + 1) as char),
-                        'A'..='Z' => Some((c as u8 - b'A' + 1) as char),
-                        // Common Ctrl+symbol mappings
-                        ' ' => Some('\x00'), // NUL
-                        '[' => Some('\x1b'), // ESC
-                        '\\' => Some('\x1c'),
-                        ']' => Some('\x1d'),
-                        '^' => Some('\x1e'),
-                        '_' => Some('\x1f'),
-                        '2' => Some('\x00'),
-                        '3' => Some('\x1b'),
-                        '4' => Some('\x1c'),
-                        '5' => Some('\x1d'),
-                        '6' => Some('\x1e'),
-                        '7' => Some('\x1f'),
-                        '8' => Some('\x7f'), // DEL
-                        _ => None,
-                    }
+            let ch = match code {
+                c if c.starts_with("Key") && c.len() == 4 => {
+                    let letter = c.chars().nth(3).unwrap();
+                    Some((letter.to_ascii_uppercase() as u8 - b'A' + 1) as char)
                 }
+                "Digit2" | "Space" => Some('\x00'),       // NUL
+                "Digit3" | "BracketLeft" => Some('\x1b'), // ESC
+                "Digit4" | "Backslash" => Some('\x1c'),
+                "Digit5" | "BracketRight" => Some('\x1d'),
+                "Digit6" => Some('\x1e'),
+                "Digit7" | "Minus" => Some('\x1f'),
+                "Digit8" => Some('\x7f'), // DEL
                 "Enter" => Some('\n'),
                 "Backspace" => Some('\x08'),
                 "Escape" => Some('\x1b'),
@@ -773,14 +779,34 @@ impl App {
         }
 
         // Alt/Option+key: prefix with ESC (standard xterm behaviour).
+        // On macOS, Option+key produces a composed Unicode character (e.g. å)
+        // rather than key="a" + altKey=true, so we derive the base character
+        // from `code` ("KeyA"→'a', "Digit1"→'1', etc.) instead of `key`.
         if alt && !ctrl {
-            if key.len() == 1 {
+            let base: Option<char> = match code {
+                c if c.starts_with("Key") && c.len() == 4 => {
+                    c.chars().nth(3).map(|ch| ch.to_ascii_lowercase())
+                }
+                c if c.starts_with("Digit") && c.len() == 6 => c.chars().nth(5),
+                "Minus" => Some('-'),
+                "Equal" => Some('='),
+                "BracketLeft" => Some('['),
+                "BracketRight" => Some(']'),
+                "Backslash" => Some('\\'),
+                "Semicolon" => Some(';'),
+                "Quote" => Some('\''),
+                "Backquote" => Some('`'),
+                "Comma" => Some(','),
+                "Period" => Some('.'),
+                "Slash" => Some('/'),
+                "Space" => Some(' '),
+                _ => None,
+            };
+            if let Some(c) = base {
                 self.uart.push_char('\x1b');
-                self.uart.push_char(key.chars().next().unwrap());
+                self.uart.push_char(c);
                 return true;
             }
-            // Alt+special keys fall through to the escape-sequence table below,
-            // but with the modifier code set to 3 (alt) or 5 (ctrl+alt etc.)
         }
 
         // ANSI/xterm escape sequences.
@@ -871,13 +897,6 @@ impl App {
             "F10" => csi!("21", "~"),
             "F11" => csi!("23", "~"),
             "F12" => csi!("24", "~"),
-
-            // Printable with modifier → consume in keydown, skip input event.
-            k if (ctrl || alt) && k.len() == 1 => {
-                // Already handled in the ctrl/alt blocks above; fall through
-                // shouldn't reach here, but return true to suppress input.
-                true
-            }
 
             // Anything else (plain printable) — let the input event handle it.
             _ => false,
@@ -994,37 +1013,65 @@ impl App {
         self.ctx.put_image_data(&img, 0.0, 0.0)
     }
 
-    fn update(&mut self, now: f64) -> Result<(), JsValue> {
-        const BATCH: u32 = 1_000_000;
-        const RENDER_INTVL: f64 = 1000.0 / 60.0;
+    fn update(&mut self, now: f64, perf: &web_sys::Performance) -> Result<(), JsValue> {
+        const TARGET_HZ: f64 = 30.0;
+        const TARGET_MS: f64 = 1000.0 / TARGET_HZ; // 33.33 ms
         const SAVE_INTVL: f64 = 10_000.0;
+        const LOG_INTVL: f64 = 20_000.0;
+        // Clamp budget adjustments to ±25% per frame to avoid wild oscillation.
+        const MAX_RATIO: f64 = 1.25;
+        const MIN_RATIO: f64 = 0.75;
+        // Absolute floor so we never stall completely.
+        const MIN_CYCLES: u64 = 1_000;
 
-        for _ in 0..BATCH {
+        // ── Run the cycle budget ──────────────────────────────────────────────
+        // One tight loop, no clock reads inside.  This is the entire hot path.
+        for _ in 0..self.cycles_per_frame {
             self.cpu.step(&mut self.uart, &mut self.video);
         }
 
-        if now - self.last_render >= RENDER_INTVL {
-            // Latch shadow → live and increment frame counter before rendering.
-            // Everything below uses the now-stable live values.
-            self.video.latch_and_tick();
+        // ── Render ───────────────────────────────────────────────────────────
+        self.video.latch_and_tick();
 
-            let w = self.video.width as usize;
-            let h = self.video.height as usize;
-            let total = w * h;
+        let w = self.video.width as usize;
+        let h = self.video.height as usize;
+        let total = w * h;
+        if let Some(canvas) = self.ctx.canvas()
+            && (canvas.width() != w as u32 || canvas.height() != h as u32)
+        {
+            canvas.set_width(w as u32);
+            canvas.set_height(h as u32);
+            self.framebuffer_rgba.resize(total * 4, 0);
+        }
+        self.render_fb()?;
 
-            // Resize canvas and RGBA buffer if video mode changed
-            if let Some(canvas) = self.ctx.canvas()
-                && (canvas.width() != w as u32 || canvas.height() != h as u32)
-            {
-                canvas.set_width(w as u32);
-                canvas.set_height(h as u32);
-                self.framebuffer_rgba.resize(total * 4, 0);
+        // ── Adapt budget ─────────────────────────────────────────────────────
+        // Measure how long *this* frame took (emulation + render).
+        // Scale the budget so next frame hits TARGET_MS exactly.
+        // frame_start == 0.0 on the very first frame — skip adaptation then.
+        if self.frame_start > 0.0 {
+            let elapsed = perf.now() - self.frame_start;
+            if elapsed > 0.0 {
+                let ratio = (TARGET_MS / elapsed).clamp(MIN_RATIO, MAX_RATIO);
+                self.cycles_per_frame =
+                    ((self.cycles_per_frame as f64 * ratio) as u64).max(MIN_CYCLES);
             }
+        }
+        self.frame_start = perf.now();
 
-            self.render_fb()?;
-            self.last_render = now;
+        // ── Periodic logging ─────────────────────────────────────────────────
+        if now - self.last_log >= LOG_INTVL {
+            let mips = self.cycles_per_frame as f64 * TARGET_HZ / 1_000_000.0;
+            let msg = format!(
+                "{} cycles/frame  ({:.1} MIPS @ {}Hz)",
+                self.cycles_per_frame, mips, TARGET_HZ as u32
+            );
+            web_sys::console::log_1(&msg.clone().into());
+            self.perf_label.set_text_content(Some(&msg));
+            self.last_log = now;
         }
 
+        // ── Autosave ─────────────────────────────────────────────────────────
         if now - self.last_save >= SAVE_INTVL {
             let data = self.export_state();
             let _ =
@@ -1223,6 +1270,7 @@ fn setup_app(
             font-size: 16px;
         }
         #hint { font-size: 11px; color: #070; margin-bottom: 8px; }
+        #perf { font-size: 11px; color: #050; margin-bottom: 4px; }
         @media (max-width: 639px) {
             html, body { margin: 0; padding: 0; overflow-x: hidden; }
             #controls { margin: 0; padding: 4px 6px; gap: 6px; flex-wrap: wrap; }
@@ -1235,7 +1283,14 @@ fn setup_app(
     ));
     document.head().unwrap().append_child(&style)?;
 
-    let app = Rc::new(RefCell::new(App::new(ctx, initial_state)));
+    let perf_label = document
+        .create_element("div")?
+        .dyn_into::<web_sys::HtmlElement>()?;
+    perf_label.set_id("perf");
+    perf_label.set_text_content(Some("—"));
+    body.append_child(&perf_label)?;
+
+    let app = Rc::new(RefCell::new(App::new(ctx, perf_label, initial_state)));
 
     // Save
     {
@@ -1369,13 +1424,16 @@ fn setup_keyboard_events(
     let consumed_c = consumed.clone();
     let kd = Closure::wrap(Box::new(move |e: KeyboardEvent| {
         let k = e.key();
+        let code = e.code();
         let ctrl = e.ctrl_key();
         let alt = e.alt_key();
         let meta = e.meta_key();
 
         app_c.borrow_mut().keys_pressed.insert(k.clone());
 
-        let did_consume = app_c.borrow_mut().handle_keydown(&k, ctrl, alt, meta);
+        let did_consume = app_c
+            .borrow_mut()
+            .handle_keydown(&k, &code, ctrl, alt, meta);
         *consumed_c.borrow_mut() = did_consume;
         if did_consume {
             e.prevent_default();
@@ -1417,11 +1475,12 @@ fn setup_keyboard_events(
 }
 
 fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Result<(), JsValue> {
+    let perf = window.performance().ok_or("no performance object")?;
     let f: Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>> = Rc::new(RefCell::new(None));
     let g = f.clone();
     let wc = window.clone();
     *g.borrow_mut() = Some(Closure::wrap(Box::new(move |now: f64| {
-        app.borrow_mut().update(now).unwrap();
+        app.borrow_mut().update(now, &perf).unwrap();
         wc.request_animation_frame(f.borrow().as_ref().unwrap().as_ref().unchecked_ref())
             .unwrap();
     }) as Box<dyn FnMut(f64)>));
